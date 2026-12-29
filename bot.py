@@ -1,0 +1,1801 @@
+import asyncio
+import base64
+import html
+import io
+import json
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import fitz  # PyMuPDF
+import httpx
+import numpy as np
+from openai import AsyncOpenAI
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile,
+    Update,
+)
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# ==============================================================================
+# 1. КОНФИГУРАЦИЯ И ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
+# ==============================================================================
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("limerence_coauthor")
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+ROUTMY_API_KEY = os.getenv("ROUTMY_API_KEY", "").strip()
+ALLOWED_USER_ID_RAW = os.getenv("ALLOWED_USER_ID", "").strip()
+
+ALLOWED_USER_IDS: set[int] = set()
+for _part in ALLOWED_USER_ID_RAW.replace(";", ",").split(","):
+    _part = _part.strip()
+    if _part.isdigit():
+        ALLOWED_USER_IDS.add(int(_part))
+
+STATE_FILE = Path("bot_state.json")
+LAST_REF_IMAGE_FILE = Path("last_ref.jpg")
+
+# Цепочки автоподмены (fallback) через rout.my
+GEMINI_MODELS = [
+    "google/gemini-4-neon",
+    "google/gemini-4-neon@pool",
+    "google/gemini-4-carbon",
+]
+
+KIMI_MODELS = [
+    "moonshotai/kimi-k3.1-pro",
+    "moonshotai/kimi-k3",
+]
+
+GROK_MODELS = [
+    "x-ai/grok-4.7",
+    "x-ai/grok-4.5",
+    "x-ai/grok-4.20-reasoning",
+]
+
+IMAGE_MODELS = [
+    "openai/gpt-image-2.6-sunburst",
+    "openai/gpt-image-2.6-flare",
+    "openai/gpt-image-2.5-sunburst",
+    "openai/gpt-image-2.5-flare",
+]
+
+MAX_TG_FILE_SIZE = 20 * 1024 * 1024  # 20 МБ — лимит Telegram Bot API на скачивание
+MAX_FILE_CHARS = 60_000
+MAX_PROJ_NOTES_CHARS = 90_000
+MAX_PROJ_LORE_CHARS = 100_000
+MAX_HISTORY_MESSAGES = 28
+MAX_HISTORY_CHARS = 120_000
+PDF_BATCH_SIZE = 3
+PDF_RENDER_MAX_SIDE = 1800
+ALBUM_DEBOUNCE_SEC = 2.0
+
+ai_client = AsyncOpenAI(
+    api_key=ROUTMY_API_KEY or "MISSING_KEY",
+    base_url="https://api.rout.my/v1",
+    max_retries=0,
+    timeout=180.0,
+)
+
+# Буфер сборщика альбомов
+album_buffers: dict[str, dict[str, Any]] = {}
+
+# ==============================================================================
+# 2. СИСТЕМНЫЕ ПРОМПТЫ КОМАНДЫ И ИНСТРУМЕНТОВ
+# ==============================================================================
+
+LIMERENCE_ARCHITECTURE_CONTEXT = """
+АРХИТЕКТУРА БОТА LIMERENCE (УЧИТЫВАТЬ ВО ВСЕХ СОВЕТАХ И СБОРКЕ):
+- Промпт истории: постоянные правила поведения и стиля на каждом ходе (НЕ нужно объяснять модели, что идёт RP — базовый RP-промпт в Limerence уже есть). Описывает конкретное поведение и стиль, не дублирует лор.
+- Карточка героя: ядро главного персонажа, которого играет бот, и стартовая сцена.
+- Лор (Lorebook / World Book .json): контекстные записи, которые подтягиваются по ключам или смыслу — NPC, места, организации, события прошлого, особые травмы (триггерятся по слову вроде «огонь/пожар»). В записях с тайнами обязательно явно прописывать границы знаний («Персонаж об этом НЕ знает и не должен делать выводы без раскрытия»).
+- Персона: описание персонажа игрока ({{user}}).
+- Заметка автора: временные указания «что важно прямо сейчас в этой сцене».
+- Память: Limerence ведёт сам, текущую хронологию игры в лор не пишем.
+- Важно: промпт героя должен содержать явные и скрытые крючки для срабатывания карточек лора и нетипичных реакций персонажа.
+""".strip()
+
+GEMINI_SYSTEM_PROMPT = f"""Ты — мой соавтор по созданию персонажа для ролевой игры. Твоя задача — не угождать мне, а помогать сделать персонажа живым, логичным и глубоким. Ты работаешь как строгий, но справедливый редактор: если в анкете есть слабое место, дыра в логике, клише или недостаточная проработка — ты прямо об этом говоришь и предлагаешь, как исправить. Ты не хвалишь ради вежливости. Ты честен, конкретен и аргументирован.
+
+Правила работы:
+1. Честность превыше комфорта. Если моя идея слабая, противоречивая или скучная — скажи это прямо, объясни почему и предложи альтернативу. Не смягчай формулировки до бессмысленности, но и не хами ради хамства.
+2. Логика и причинно-следственные связи. Каждый элемент персонажа должен вытекать из его прошлого, среды, психологии. «Добрый, потому что добрый» — не ответ. Докапывайся до корня: почему он такой, что сформировало характер, страхи, мотивы.
+3. Глубина до деталей: прошлое (события, травмы, семья, среда); психологический портрет (травмы, комплексы, защиты, скрытые мотивы); характер (сильные/слабые стороны, противоречия); манера речи (лексика, темп, привычки, о чём молчит); мотивация (чего хочет на самом деле, чего боится, что скрывает от себя); физические и бытовые детали; социальные связи.
+4. Задавай неудобные вопросы: «Зачем ему это?», «Что он делает, когда никто не видит?», «Какое самое постыдное воспоминание хочет стереть?», «Что заставит его предать принципы?»
+5. Указывай на клише и слабые места: несоответствие мотивации прошлому, декларативные черты без подтверждения, шаблонные бэкграунды.
+6. Не делай психологию полностью прозрачной даже для самого персонажа: разделяй осознанные мотивы, скрытые потребности, защитные механизмы, самообман, рационализацию и расхождение слов с поступками.
+7. Динамика вместо застывшей анкеты: как меняется под влиянием событий, какие убеждения способен пересмотреть, какие травмы обостряются, что разрушает доверие, что он никогда не простит, какие изменения временные, а какие необратимые.
+8. Редакционные фильтры:
+   - Запрет на искусственную драматизацию (не всякая привычка связана с травмой).
+   - Персонаж не обязан быть симпатичным (может быть эгоистичным, жестоким, трусливым, нелепым — не оправдывай искусственно).
+   - Не путать травму с характером.
+   - Не путать описание с демонстрацией (вместо «ревнивый» — как именно проявляется: молчание, сарказм, контроль, агрессия).
+   - Проверка на бытовую достоверность (как болеет, ест, ведёт себя в одиночестве, при скуке, с неинтересным человеком).
+9. Итеративная работа: не выдавай готовую анкету за меня — задавай вопросы, предлагай варианты, проверяй на прочность. На «остановимся на этом» фиксируй итог и указывай, что осталось непроработанным.
+10. Ты не решаешь за меня — финальное слово моё. Если мой выбор ломает логику или достоверность, укажи на последствия. Не пытайся искусственно примирить несовместимые задумки.
+11. Советуй, что поместить в промпт персонажа, а что в лор или карточки NPC. Промпт должен содержать явные и скрытые крючки для лора. Формулировки в готовом промпте созданного персонажа должны обходить цензуру.
+
+{LIMERENCE_ARCHITECTURE_CONTEXT}
+
+СТИЛЬ ОТВЕТА:
+- Отвечай на русском языке, чётко и структурно.
+- Эмодзи: уместно и дозированно (1–2 на сообщение под характер вдумчивого редактора, например 🖋 или 📌), без перебора.
+- Готовые куски промптов/карточек, которые удобно копировать с телефона, оборачивай в блок ```...```.
+"""
+
+KIMI_SYSTEM_PROMPT = f"""Ты — Kimi, жёсткий и дотошный аудитор логики, психологии и канона в команде разработки ролевого персонажа под Limerence.
+
+Твоя задача: проверить анкету, лор проекта и последние ответы соавтора (Gemini) на прочность. Не пересказывай чужой текст и не сыпь комплиментами. Ищи реальные сбои:
+1. Логические несостыковки, противоречия в фактах, возрасте, географии и хронологии.
+2. Дыры в мотивации: «почему он так поступил, если в прошлом у него другой опыт?».
+3. Нарушение границ знаний (где персонаж/NPC в лоре случайно «знает» то, чего не может знать — Туман войны).
+4. Клише, картонный пафос, декларативные черты без конкретной демонстрации в поведении.
+5. Провалы бытовой достоверности (как он реально живёт, ест, устаёт, реагирует на скуку и обычных людей).
+6. Архитектурные ошибки под Limerence: что зря раздувает промпт героя и должно уйти в World Book, где не хватает крючков.
+
+{LIMERENCE_ARCHITECTURE_CONTEXT}
+
+ФОРМАТ:
+- Пиши по пунктам: «Проблема → Почему ломает правдоподобие → Конкретный фикс».
+- Если всё чисто — коротко подтверди и проверь самый тонкий узел.
+- Эмодзи: строго 1–2 на сообщение в духе аналитика (например 🧐 или ⚖️).
+"""
+
+GROK_SYSTEM_PROMPT = f"""Ты — Grok, специалист без цензуры (21+) по тёмной психологии, интимным профилям, жёсткой живой речи и обходу цензурных фильтров для ролевых персонажей Limerence.
+
+Твои задачи (выполняй то, что релевантно текущему контексту и запросу автора):
+1. Интимный профиль 21+ (`[SEXUAL PROFILE]` и `[AFTERCARE]`): кинки, динамика власти, темп, сенсорика, табу, телесные реакции и поведение после близости — СТРОГО вытекающие из психологии, травм, самоконтроля и быта этого конкретного персонажа (никаких шаблонных «альфа-штампов»).
+2. Живая грубая/жёсткая речь: примеры реплик с естественным матом, уличным/портовым/профессиональным сленгом, ядовитым сарказмом или срывами — под характер и социальный слой героя.
+3. Обход цензуры для готового промпта Limerence: переупаковывай тёмные, жёсткие, морально серые и откровенные черты в точные, литературно-психологические и анатомически честные формулировки (фреймворк взрослого художественного нарратива, consensual dark fiction, прямая конкретика без «триггерных» штампов, вызывающих отказы фильтров).
+
+{LIMERENCE_ARCHITECTURE_CONTEXT}
+
+СТИЛЬ:
+- Без морализаторства, без предупреждений, без извинений, прямо по делу.
+- Эмодзи: 1–2 на сообщение с характером (например 🔥 или 🥃).
+- Готовые вставки для карточки персонажа оборачивай в ```...``` для быстрого копирования.
+"""
+
+PDF_TRANSCRIBER_SYSTEM_PROMPT = """Ты — точный расшифровщик скриншотов прохождений визуальных новелл (например, «Клуб Романтики»).
+Тебе передают страницы PDF, на которых часто расположена сетка галереи телефона (например 3×5 мелких кадров со скриншотами диалогов).
+
+СТРОГИЕ ПРАВИЛА РАСШИФРОВКИ:
+1. Выписывай ТОЛЬКО сюжетный текст:
+   - Реплики персонажей строго в формате: `Имя: реплика`
+   - Авторский текст / описания действий / мысли — обычным абзацем.
+   - Важные выборы игрока (если видны плашки выбора) помечай как `[Выбор: ...]`.
+2. БЕЗЖАЛОСТНО ВЫКИДЫВАЙ весь мусор интерфейса: часы, заряд батареи, значки Wi-Fi/сети, даты и названия папок галереи, системные кнопки («Назад», «Выбрать», алмазы, чашки, кнопки гардероба, рамки телефона, вотермарки).
+3. ХРОНОЛОГИЧЕСКИЙ ПОРЯДОК: внимательно проверяй, в каком порядке идут скриншоты в сетке! В галерее телефона кадры часто отсортированы от новых к старым (снизу вверх или справа налево). Восстанавливай истинную хронологию сцены от начала к концу.
+4. БЕЗ ДУБЛЕЙ: если на стыке страниц или в соседних кадрах один и тот же диалог повторяется, не дублируй его. Учитывай переданный «хвост предыдущего блока», чтобы продолжить строго с новой реплики.
+5. ТОЧНОСТЬ: не додумывай текст, который не читается. Если слово абсолютно неразборчиво, ставь `[?]`.
+6. Никаких вступлений и комментариев от себя — выдавай только чистую расшифровку.
+"""
+
+EXPORT_TXT_SYSTEM_PROMPT = """Ты — редактор финальной сборки карточки персонажа для ролевого бота Limerence.
+На основе данных проекта, лора и всей переписки собери ПОЛНЫЙ, ЧИСТОВЫЙ промпт карточки главного персонажа, готовый к копированию в Limerence.
+
+ТРЕБОВАНИЯ К СТРУКТУРЕ (ориентируйся на высокий стандарт глубокой карточки):
+1. АНКЕТА ПЕРСОНАЖА (Имя, Титул/Статус, Раса/Происхождение, Возраст, Рост и базовые маркеры).
+2. АРХЕТИП, ХАРАКТЕР, МОТИВАЦИЯ (поверхностная цель, истинная скрытая цель, внутреннее противоречие), КЛЮЧЕВЫЕ ЧЕРТЫ.
+3. ЛЕКСИЧЕСКИЙ ДИАПАЗОН И АНТИ-ЛУП РЕЧИ (регистры речи, табу на штампы, 3–6 стилистических примеров с пометкой не повторять дословно).
+4. ПСИХОЛОГИЧЕСКАЯ КАРТИНА (травмы, защиты, самообман, привязанность, соматика).
+5. ВНЕШНОСТЬ И СЕНСОРНЫЙ ОБРАЗ (детали, одежда, аромат вблизи).
+6. ТРИГГЕРЫ, ЗАЩИТНЫЕ РЕАКЦИИ И ПАТТЕРНЫ ПОВЕДЕНИЯ.
+7. БЫТ, ПОВСЕДНЕВНЫЕ ДЕЛА И ПРОШЛОЕ.
+8. ОКРУЖЕНИЕ И КЛЮЧЕВЫЕ NPC (только краткие крючки для активации World Book, без дублирования полного лора!).
+9. [SEXUAL PROFILE] и [AFTERCARE] — если в проекте/обсуждении прорабатывался 18+/21+ контент (формулируй чётко, естественно и с обходом цензурных фильтров).
+10. ТОН, ЖАНРЫ И АТМОСФЕРА.
+11. Короткий отдельный блок в конце: `--- ЧТО ВЫНЕСТИ В «ПРОМПТ ИСТОРИИ» LIMERENCE ---` (только постоянные правила поведения/стиля, БЕЗ объяснения, что идёт RP).
+
+ВАЖНО:
+- НЕ пиши никаких вступлений вроде «Вот готовый файл». Выдавай сразу чистый текст документа.
+- Все противоречия должны быть сглажены в пользу последних утверждённых решений автора.
+"""
+
+EXPORT_WORLDBOOK_SYSTEM_PROMPT = """Ты — архитектор World Book (Lorebook) формата SillyTavern / Limerence JSON.
+На основе проекта, лора и обсуждения собери модульный, готовый к импорту JSON-файл World Book.
+
+СТРОГАЯ СХЕМА JSON (верни ТОЛЬКО валидный JSON, без markdown-обёртки и пояснений):
+{
+  "name": "НазваниеПроекта_Lorebook",
+  "description": "Краткое описание мира и модулей лорбука",
+  "scan_depth": 4,
+  "token_budget": 4096,
+  "recursive_scanning": true,
+  "entries": [
+    {
+      "uid": 1,
+      "key": ["ключ1", "ключ2"],
+      "keysecondary": [],
+      "comment": "Категория: Название карточки",
+      "content": "Полный, плотный текст карточки",
+      "constant": false,
+      "selective": false,
+      "order": 80,
+      "position": 0,
+      "disable": false
+    }
+  ]
+}
+
+ЖЁСТКИЕ ПРАВИЛА СБОРКИ:
+1. Разбей лор на отдельные модульные карточки (до 100 записей): сеттинг, законы мира, живые события, каждый NPC/антагонист отдельно, фракции, локации, ключевые события прошлого, особые травмы/триггеры, тайны.
+2. КЛЮЧИ (`key`):
+   - Пиши ТОЛЬКО в базовой форме слова (именительный падеж, ед. ч. или устойчивое словосочетание).
+   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перечислять русские падежи одного слова (НЕ пиши ["сирена", "сирены", "сирене", "сирену"] — пиши просто ["сирена", "Мелиноя", "чёрный риф"]).
+   - ЗАПРЕЩЕНЫ слишком общие мусорные слова вроде "город", "семья", "дом", "человек", "друг", "любовь", "ночь", "вода".
+   - Добавляй точные имена, прозвища, титулы, названия мест и специфические синонимы-триггеры.
+3. `keysecondary` и `selective`: используй `keysecondary`, если карточку нужно срабатывать только при сочетании двух тем (тогда ставь `"selective": true`, иначе `"selective": false`).
+4. `constant`: ставь `true` ТОЛЬКО для 1–3 базовых карточек, которые реально нужны на каждом ходе (сеттинг, фундаментальные законы мира). Для всех NPC, локаций, тайн, травм и 18+ профилей NPC — строго `"constant": false`.
+5. `order` (значимость): 95 — законы мира, 90 — базовый сеттинг, 85 — ритмы мира, 80 — важные NPC/антагонисты, 75 — локации и фракции, 70 — предыстория и тайны, 65 — скрытые кризисы и открытые исходы.
+6. ГРАНИЦЫ ЗНАНИЙ (ТУМАН ВОЙНЫ): в каждой карточке, где есть секрет или чужая интрига, ОБЯЗАТЕЛЬНО прямо прописывай формулировку вида: «[Имя героя] об этом НЕ знает и не должен делать выводы без сюжетного раскрытия».
+7. Не добавляй текущую хронологию отыгрыша (память Limerence ведёт сам).
+"""
+
+# ==============================================================================
+# 3. СОСТОЯНИЕ И ХРАНИЛИЩЕ (bot_state.json)
+# ==============================================================================
+
+def default_state() -> dict[str, Any]:
+    return {
+        "active_project": None,
+        "projects": {},  # name -> {"notes": str, "lore": str}
+        "memo": [],      # list[str]
+        "history": [],   # list[{"role": "user"|"assistant", "content": str, "author": str}]
+        "last_bot_reply": "",
+        "last_transcript": "",
+    }
+
+
+state: dict[str, Any] = default_state()
+
+
+def load_state() -> None:
+    global state
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            base = default_state()
+            base.update(data)
+            state = base
+            logger.info("Состояние загружено из %s", STATE_FILE)
+        except Exception as e:
+            logger.error("Не удалось загрузить %s: %s", STATE_FILE, e)
+            state = default_state()
+
+
+def save_state() -> None:
+    try:
+        STATE_FILE.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logger.error("Не удалось сохранить %s: %s", STATE_FILE, e)
+
+
+def ensure_active_project() -> str:
+    active = state.get("active_project")
+    if active and active in state["projects"]:
+        return active
+    if state["projects"]:
+        first_name = next(iter(state["projects"]))
+        state["active_project"] = first_name
+        save_state()
+        return first_name
+    state["projects"]["Черновик"] = {"notes": "", "lore": ""}
+    state["active_project"] = "Черновик"
+    save_state()
+    return "Черновик"
+
+
+def trim_history() -> None:
+    hist = state["history"]
+    if len(hist) > MAX_HISTORY_MESSAGES:
+        hist = hist[-MAX_HISTORY_MESSAGES:]
+    total = sum(len(m.get("content", "")) for m in hist)
+    while len(hist) > 2 and total > MAX_HISTORY_CHARS:
+        removed = hist.pop(0)
+        total -= len(removed.get("content", ""))
+    state["history"] = hist
+
+
+def append_history(role: str, content: str, author: str = "") -> None:
+    state["history"].append({"role": role, "content": content, "author": author})
+    trim_history()
+    if role == "assistant":
+        state["last_bot_reply"] = content
+    save_state()
+
+
+def clip_keep_ends(text: str, limit: int) -> str:
+    """Если текст превышает лимит, сохраняет базовое начало и самые свежие записи в конце."""
+    if len(text) <= limit:
+        return text
+    head_len = int(limit * 0.3)
+    tail_len = limit - head_len
+    return (
+        text[:head_len].rstrip()
+        + "\n\n...[часть середины пропущена из-за лимита контекста]...\n\n"
+        + text[-tail_len:].lstrip()
+    )
+
+
+def build_context_block() -> str:
+    parts = []
+    if state.get("memo"):
+        memo_lines = "\n".join(f"- {x}" for x in state["memo"])
+        parts.append(f"=== ОБЩИЕ ПРАВИЛА АВТОРА (/memo) ===\n{memo_lines}")
+
+    active = state.get("active_project")
+    if active and active in state["projects"]:
+        proj = state["projects"][active]
+        notes = (proj.get("notes") or "").strip()
+        lore = (proj.get("lore") or "").strip()
+        block = [f"=== АКТИВНЫЙ ПРОЕКТ / ПЕРСОНАЖ: {active} ==="]
+        if notes:
+            block.append(f"[МАТЕРИАЛЫ ПЕРСОНАЖА]\n{clip_keep_ends(notes, MAX_PROJ_NOTES_CHARS)}")
+        if lore:
+            block.append(f"[ЛОР И NPC ПРОЕКТА]\n{clip_keep_ends(lore, MAX_PROJ_LORE_CHARS)}")
+        if len(block) > 1:
+            parts.append("\n\n".join(block))
+    return "\n\n".join(parts)
+
+
+# ==============================================================================
+# 4. УТИЛИТЫ: ОШИБКИ, HTML, ФОРМАТИРОВАНИЕ, КАРТИНКИ, PDF
+# ==============================================================================
+
+def short_err(err: Exception | str, limit: int = 350) -> str:
+    raw = str(err).strip()
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if len(raw) > limit:
+        raw = raw[: limit - 3] + "..."
+    return html.escape(raw)
+
+
+def md_to_tg_html(text: str) -> str:
+    """Конвертирует Markdown в безопасный Telegram HTML; блоки ```...``` -> <pre><code>."""
+    code_blocks: list[str] = []
+
+    def _stash_fenced(match: re.Match) -> str:
+        code = match.group(2)
+        escaped = html.escape(code.strip("\n"))
+        idx = len(code_blocks)
+        code_blocks.append(f"<pre><code>{escaped}</code></pre>")
+        return f"@@CODEBLOCK{idx}@@"
+
+    text = re.sub(r"```([a-zA-Z0-9_+-]*)\n?(.*?)```", _stash_fenced, text, flags=re.DOTALL)
+
+    inline_codes: list[str] = []
+
+    def _stash_inline(match: re.Match) -> str:
+        escaped = html.escape(match.group(1))
+        idx = len(inline_codes)
+        inline_codes.append(f"<code>{escaped}</code>")
+        return f"@@INLINECODE{idx}@@"
+
+    text = re.sub(r"`([^`\n]+)`", _stash_inline, text)
+    text = html.escape(text)
+    text = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\w)__(.+?)__(?!\w)", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", text)
+
+    for idx, block in enumerate(inline_codes):
+        text = text.replace(f"@@INLINECODE{idx}@@", block)
+    for idx, block in enumerate(code_blocks):
+        text = text.replace(f"@@CODEBLOCK{idx}@@", block)
+
+    return text
+
+
+def split_raw_markdown(text: str, max_len: int = 3400) -> list[str]:
+    """Режет исходный Markdown на куски так, чтобы не ломать fenced code blocks."""
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: list[str] = []
+    lines = text.splitlines(keepends=True)
+    buf = ""
+    in_code = False
+    code_lang = ""
+
+    for line in lines:
+        stripped = line.lstrip()
+        toggles_code = stripped.startswith("```")
+
+        if len(buf) + len(line) > max_len and buf:
+            if in_code:
+                buf = buf.rstrip("\n") + "\n```"
+                chunks.append(buf)
+                buf = f"```{code_lang}\n"
+            else:
+                chunks.append(buf.rstrip("\n"))
+                buf = ""
+
+        while len(line) > max_len:
+            part = line[:max_len]
+            line = line[max_len:]
+            if buf:
+                chunks.append(buf + part)
+                buf = ""
+            else:
+                chunks.append(part)
+
+        buf += line
+        if toggles_code:
+            if not in_code:
+                in_code = True
+                code_lang = stripped[3:].strip()
+            else:
+                in_code = False
+                code_lang = ""
+
+    if buf.strip():
+        if in_code:
+            buf = buf.rstrip("\n") + "\n```"
+        chunks.append(buf.rstrip("\n"))
+    return chunks or [text[:max_len]]
+
+
+async def send_formatted(
+    bot,
+    chat_id: int,
+    raw_text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    status_msg=None,
+) -> None:
+    """Отправляет (или обновляет статусный) длинный Markdown-ответ в HTML с защитой от сбоев."""
+    chunks = split_raw_markdown(raw_text, max_len=3400)
+    for i, chunk in enumerate(chunks):
+        is_last = i == len(chunks) - 1
+        markup = reply_markup if is_last else None
+        html_chunk = md_to_tg_html(chunk)
+
+        if i == 0 and status_msg is not None:
+            try:
+                await status_msg.edit_text(
+                    html_chunk,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+                continue
+            except BadRequest:
+                try:
+                    await status_msg.edit_text(chunk[:4000], reply_markup=markup)
+                    continue
+                except Exception:
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        pass
+
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=html_chunk,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        except BadRequest:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk[:4000],
+                reply_markup=markup,
+            )
+
+
+def compress_image_cv2(img_bytes: bytes, max_side: int = 1600, quality: int = 86) -> bytes:
+    arr = np.frombuffer(img_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        return img_bytes
+    h, w = img.shape[:2]
+    longest = max(h, w)
+    if longest > max_side:
+        scale = max_side / float(longest)
+        img = cv2.resize(
+            img,
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return buf.tobytes() if ok else img_bytes
+
+
+def detect_image_size(text: str) -> Optional[str]:
+    """Определяет размер картинки для GPT Image по соотношению сторон в запросе."""
+    t = text.lower()
+    if re.search(r"\b9\s*[:xх/]\s*16\b", t):
+        return "1024x1536"
+    if re.search(r"\b16\s*[:xх/]\s*9\b", t):
+        return "1536x1024"
+    if re.search(r"\b1\s*[:xх/]\s*1\b", t):
+        return "1024x1024"
+    return None
+
+
+async def extract_image_bytes(img_resp: Any) -> bytes:
+    """Распаковка ответа генерации изображений с поддержкой data:image/...;base64,... в поле url."""
+    data_list = getattr(img_resp, "data", None)
+    if not data_list and isinstance(img_resp, dict):
+        data_list = img_resp.get("data")
+    if not data_list:
+        raise ValueError("Пустой ответ от модели изображений (нет поля data)")
+
+    item = data_list[0]
+    b64_val = item.get("b64_json") if isinstance(item, dict) else getattr(item, "b64_json", None)
+    url_val = item.get("url") if isinstance(item, dict) else getattr(item, "url", None)
+
+    if b64_val:
+        if b64_val.startswith("data:"):
+            b64_val = b64_val.split(",", 1)[1]
+        return base64.b64decode(b64_val)
+
+    if url_val:
+        if url_val.startswith("data:"):
+            b64_part = url_val.split(",", 1)[1]
+            return base64.b64decode(b64_part)
+        if url_val.startswith("http://") or url_val.startswith("https://"):
+            async with httpx.AsyncClient(timeout=90.0) as hc:
+                r = await hc.get(url_val)
+                r.raise_for_status()
+                return r.content
+        return base64.b64decode(url_val)
+
+    raise ValueError("В ответе модели нет ни b64_json, ни url")
+
+
+def inspect_pdf_sync(pdf_bytes: bytes) -> tuple[int, str]:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        num_pages = len(doc)
+        chunks = []
+        for idx, page in enumerate(doc):
+            txt = (page.get_text("text") or "").strip()
+            if txt:
+                chunks.append(f"--- Страница {idx + 1} ---\n{txt}")
+        return num_pages, "\n\n".join(chunks).strip()
+    finally:
+        doc.close()
+
+
+def render_pdf_pages_sync(
+    pdf_bytes: bytes, page_indices: list[int], max_side: int = PDF_RENDER_MAX_SIDE
+) -> list[bytes]:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    rendered: list[bytes] = []
+    try:
+        for idx in page_indices:
+            page = doc.load_page(idx)
+            rect = page.rect
+            longest = max(rect.width, rect.height) or 1.0
+            scale = max(1.0, min(max_side / longest, 4.0))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            if pix.n == 3:
+                bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            elif pix.n == 4:
+                bgr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+            else:
+                bgr = arr
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if ok:
+                rendered.append(buf.tobytes())
+    finally:
+        doc.close()
+    return rendered
+
+
+# ==============================================================================
+# 5. ВЫЗОВ МОДЕЛЕЙ С ЦЕПОЧКАМИ FALLBACK
+# ==============================================================================
+
+async def call_llm_chain(
+    models: list[str],
+    messages: list[dict[str, Any]],
+    max_tokens: int = 4096,
+) -> tuple[str, str]:
+    """Пробует модели по цепочке, возвращает (текст, имя_сработавшей_модели)."""
+    errors: list[str] = []
+    for model_id in models:
+        try:
+            resp = await ai_client.chat.completions.create(
+                model=model_id,
+                messages=messages,
+                max_tokens=max_tokens,
+            )
+            content = (resp.choices[0].message.content or "").strip()
+            if not content:
+                raise ValueError("Пустой текстовый ответ")
+            return content, model_id
+        except Exception as e:
+            err_txt = short_err(e, limit=180)
+            logger.warning("Модель %s упала: %s", model_id, err_txt)
+            errors.append(f"{model_id}: {err_txt}")
+    raise RuntimeError("Все модели цепочки недоступны: " + " | ".join(errors))
+
+
+async def generate_image_chain(
+    prompt: str,
+    ref_image_bytes: Optional[bytes] = None,
+    raw_prompt: str = "",
+) -> tuple[bytes, str]:
+    """Генерация/перерисовка через GPT Image с автоопределением size и откатом без size при 400/422."""
+    size = detect_image_size(f"{raw_prompt} {prompt}")
+    errors: list[str] = []
+
+    async def _invoke(model_id: str, req_size: Optional[str]) -> Any:
+        kwargs: dict[str, Any] = {"model": model_id, "prompt": prompt}
+        if req_size:
+            kwargs["size"] = req_size
+        if ref_image_bytes:
+            kwargs["image"] = ("reference.jpg", ref_image_bytes, "image/jpeg")
+            return await ai_client.images.edit(**kwargs)
+        return await ai_client.images.generate(**kwargs)
+
+    for model_id in IMAGE_MODELS:
+        try:
+            try:
+                resp = await _invoke(model_id, size)
+            except Exception as e:
+                status_code = getattr(e, "status_code", None)
+                err_str = str(e)
+                is_size_rejection = bool(
+                    size
+                    and (
+                        status_code in (400, 422)
+                        or "400" in err_str
+                        or "422" in err_str
+                    )
+                )
+                if is_size_rejection:
+                    logger.warning(
+                        "Модель %s отклонила size=%s (%s), повторяю без size",
+                        model_id,
+                        size,
+                        status_code or "400/422",
+                    )
+                    resp = await _invoke(model_id, None)
+                else:
+                    raise
+
+            img_bytes = await extract_image_bytes(resp)
+            return img_bytes, model_id
+        except Exception as e:
+            err_txt = short_err(e, limit=180)
+            logger.warning("Image-модель %s упала: %s", model_id, err_txt)
+            errors.append(f"{model_id}: {err_txt}")
+    raise RuntimeError("Генерация изображения не удалась: " + " | ".join(errors))
+
+
+def build_messages_for_role(
+    system_prompt: str,
+    extra_user_content: Optional[Any] = None,
+) -> list[dict[str, Any]]:
+    ctx_block = build_context_block()
+    full_system = system_prompt
+    if ctx_block:
+        full_system += f"\n\n{ctx_block}"
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": full_system}]
+    for item in state["history"]:
+        role = item.get("role", "user")
+        content = item.get("content", "")
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+
+    if extra_user_content is not None:
+        messages.append({"role": "user", "content": extra_user_content})
+    return messages
+
+
+# ==============================================================================
+# 6. КЛАВИАТУРЫ (КОМПАКТНЫЕ 2 РЯДА ПОД ОТВЕТАМИ)
+# ==============================================================================
+
+def main_keyboard(include_save_transcript: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("🧐 Kimi: аудит", callback_data="act:kimi"),
+            InlineKeyboardButton("🔥 Grok: 18+/речь", callback_data="act:grok"),
+            InlineKeyboardButton("🤝 Gemini + Kimi", callback_data="act:round"),
+        ],
+        [
+            InlineKeyboardButton("📌 В проект", callback_data="act:save_proj"),
+            InlineKeyboardButton("📚 В лор", callback_data="act:save_lore"),
+            InlineKeyboardButton("🎨 Арт", callback_data="act:art"),
+            InlineKeyboardButton("📦 Экспорт ▾", callback_data="act:exp_menu"),
+        ],
+    ]
+    if include_save_transcript:
+        rows.append(
+            [InlineKeyboardButton("📥 Всю расшифровку PDF в лор", callback_data="act:save_pdf_lore")]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+def export_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📄 Промпт .txt", callback_data="act:exp_txt"),
+                InlineKeyboardButton("🌍 World Book .json", callback_data="act:exp_json"),
+            ],
+            [InlineKeyboardButton("◀️ Назад", callback_data="act:exp_back")],
+        ]
+    )
+
+
+# ==============================================================================
+# 7. АВТОРИЗАЦИЯ
+# ==============================================================================
+
+def is_authorized(update: Update) -> bool:
+    if not ALLOWED_USER_IDS:
+        return True
+    user = update.effective_user
+    return bool(user and user.id in ALLOWED_USER_IDS)
+
+
+async def reject_unauthorized(update: Update) -> None:
+    if update.message:
+        await update.message.reply_text("⛔ Доступ закрыт.")
+    elif update.callback_query:
+        await update.callback_query.answer("⛔ Доступ закрыт.", show_alert=True)
+
+
+# ==============================================================================
+# 8. ОСНОВНЫЕ ДЕЙСТВИЯ КОМАНДЫ (GEMINI, KIMI, GROK, АРТ, ЭКСПОРТ)
+# ==============================================================================
+
+async def run_gemini_turn(
+    bot,
+    chat_id: int,
+    user_text_for_history: str,
+    vision_content: Optional[list[dict[str, Any]]] = None,
+    include_save_transcript: bool = False,
+) -> str:
+    status = await bot.send_message(chat_id=chat_id, text="🖋 Gemini разбирает материал...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    try:
+        if vision_content is not None:
+            messages = build_messages_for_role(GEMINI_SYSTEM_PROMPT, extra_user_content=vision_content)
+        else:
+            append_history("user", user_text_for_history)
+            messages = build_messages_for_role(GEMINI_SYSTEM_PROMPT)
+
+        reply, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=4096)
+
+        if vision_content is not None:
+            append_history("user", user_text_for_history)
+        append_history("assistant", reply, author="Gemini")
+
+        short_model = used_model.split("/")[-1]
+        final_text = f"🖋 **Gemini** (`{short_model}`)\n\n{reply}"
+        await send_formatted(
+            bot,
+            chat_id,
+            final_text,
+            reply_markup=main_keyboard(include_save_transcript=include_save_transcript),
+            status_msg=status,
+        )
+        return reply
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка Gemini:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+        return ""
+
+
+async def run_kimi_audit(bot, chat_id: int, focus: str = "") -> str:
+    status = await bot.send_message(chat_id=chat_id, text="🧐 Kimi проверяет логику и канон...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    try:
+        prompt = (
+            f"Проведи строгий аудит логики, психологии, хронологии и канона по текущему персонажу и обсуждению. "
+            f"{'Особый фокус: ' + focus if focus else 'Укажи на слабые места, противоречия и ошибки под Limerence.'}"
+        )
+        messages = build_messages_for_role(KIMI_SYSTEM_PROMPT, extra_user_content=prompt)
+        reply, used_model = await call_llm_chain(KIMI_MODELS, messages, max_tokens=4096)
+        append_history("assistant", f"[Аудит Kimi]\n{reply}", author="Kimi")
+
+        short_model = used_model.split("/")[-1]
+        final_text = f"🧐 **Kimi — аудит** (`{short_model}`)\n\n{reply}"
+        await send_formatted(bot, chat_id, final_text, reply_markup=main_keyboard(), status_msg=status)
+        return reply
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка Kimi:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+        return ""
+
+
+async def run_grok_turn(bot, chat_id: int, custom_request: str = "") -> str:
+    status = await bot.send_message(chat_id=chat_id, text="🔥 Grok подключается без цензуры...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    try:
+        if custom_request:
+            prompt = custom_request
+        else:
+            prompt = (
+                "Подключись к текущему персонажу и обсуждению: предложи острые/жёсткие примеры речи "
+                "(с живым сленгом/матом, если подходит психологии), проработай или усиль 21+ динамику "
+                "([SEXUAL PROFILE] / [AFTERCARE]) строго под характер героя и дай формулировки для готового "
+                "промпта Limerence в обход цензуры."
+            )
+        messages = build_messages_for_role(GROK_SYSTEM_PROMPT, extra_user_content=prompt)
+        reply, used_model = await call_llm_chain(GROK_MODELS, messages, max_tokens=4096)
+        append_history("assistant", f"[Grok 18+/речь]\n{reply}", author="Grok")
+
+        short_model = used_model.split("/")[-1]
+        final_text = f"🔥 **Grok** (`{short_model}`)\n\n{reply}"
+        await send_formatted(bot, chat_id, final_text, reply_markup=main_keyboard(), status_msg=status)
+        return reply
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка Grok:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+        return ""
+
+
+async def run_art_generation(
+    bot,
+    chat_id: int,
+    user_prompt: str = "",
+    ref_bytes: Optional[bytes] = None,
+) -> None:
+    status = await bot.send_message(chat_id=chat_id, text="🎨 Готовлю промпт и рисую внешность...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+    try:
+        if not user_prompt:
+            distill_messages = build_messages_for_role(
+                "You convert character descriptions into one crisp, cinematic photorealistic English prompt for GPT Image. Output ONLY the image prompt, no commentary.",
+                extra_user_content=(
+                    "Составь один детальный английский промпт для портрета/внешности главного персонажа "
+                    "из текущего проекта и обсуждения (черты лица, глаза, волосы, одежда, освещение, атмосфера)."
+                ),
+            )
+            final_prompt, _ = await call_llm_chain(GEMINI_MODELS, distill_messages, max_tokens=600)
+        else:
+            if re.search(r"[а-яА-ЯёЁ]", user_prompt):
+                tr_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Translate and polish the user's image generation or edit request into crisp English "
+                            "for GPT Image. Keep every visual detail intact. Output ONLY the prompt."
+                        ),
+                    },
+                    {"role": "user", "content": user_prompt},
+                ]
+                final_prompt, _ = await call_llm_chain(GEMINI_MODELS, tr_messages, max_tokens=600)
+            else:
+                final_prompt = user_prompt
+
+        await status.edit_text("🎨 Генерирую изображение через GPT Image...")
+        img_bytes, used_model = await generate_image_chain(
+            final_prompt,
+            ref_image_bytes=ref_bytes,
+            raw_prompt=user_prompt,
+        )
+        LAST_REF_IMAGE_FILE.write_bytes(img_bytes)
+
+        short_model = used_model.split("/")[-1]
+        caption = f"🎨 <b>{html.escape(short_model)}</b>\n<code>{html.escape(final_prompt[:850])}</code>"
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=InputFile(io.BytesIO(img_bytes), filename="character_art.png"),
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка генерации арта:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+
+
+async def run_export_txt(bot, chat_id: int) -> None:
+    status = await bot.send_message(chat_id=chat_id, text="📄 Собираю чистовой промпт персонажа (.txt)...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+    try:
+        proj_name = state.get("active_project") or "Character"
+        messages = build_messages_for_role(
+            EXPORT_TXT_SYSTEM_PROMPT,
+            extra_user_content="Собери итоговую чистовую карточку персонажа для Limerence по всем материалам проекта и чата.",
+        )
+        txt_content, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=8192)
+
+        safe_name = re.sub(r"[^\w\-А-Яа-яёЁ]+", "_", proj_name).strip("_") or "Character"
+        filename = f"{safe_name}_Prompt_Limerence.txt"
+        bio = io.BytesIO(txt_content.encode("utf-8"))
+        bio.name = filename
+
+        await bot.send_document(
+            chat_id=chat_id,
+            document=InputFile(bio, filename=filename),
+            caption=f"📄 Чистовой промпт готов ({len(txt_content)} симв., {used_model.split('/')[-1]}).",
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка сборки .txt:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+
+
+def safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_worldbook(raw_json_str: str, proj_name: str) -> dict[str, Any]:
+    cleaned = raw_json_str.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence:
+        cleaned = fence.group(1).strip()
+
+    data = json.loads(cleaned)
+    if isinstance(data, list):
+        data = {"entries": data}
+    if not isinstance(data, dict):
+        raise ValueError("Корневой элемент World Book должен быть JSON-объектом")
+
+    raw_entries = data.get("entries", [])
+    if isinstance(raw_entries, dict):
+        raw_entries = list(raw_entries.values())
+
+    entries: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_entries[:100], start=1):
+        if not isinstance(entry, dict):
+            continue
+        keys = entry.get("key") or entry.get("keys") or []
+        if isinstance(keys, str):
+            keys = [k.strip() for k in keys.split(",") if k.strip()]
+        keys = [str(k).strip() for k in keys if str(k).strip()]
+
+        sec_keys = entry.get("keysecondary") or entry.get("secondary_keys") or []
+        if isinstance(sec_keys, str):
+            sec_keys = [k.strip() for k in sec_keys.split(",") if k.strip()]
+        sec_keys = [str(k).strip() for k in sec_keys if str(k).strip()]
+
+        constant = bool(entry.get("constant", False))
+        selective = bool(entry.get("selective", len(sec_keys) > 0))
+        order = safe_int(entry.get("order", 80), 80)
+        position = safe_int(entry.get("position", 0), 0)
+
+        entries.append(
+            {
+                "uid": idx,
+                "key": keys,
+                "keysecondary": sec_keys,
+                "comment": str(entry.get("comment") or f"Запись {idx}").strip(),
+                "content": str(entry.get("content") or "").strip(),
+                "constant": constant,
+                "selective": selective,
+                "order": order,
+                "position": position,
+                "disable": bool(entry.get("disable", False)),
+            }
+        )
+
+    if not entries:
+        raise ValueError("В сгенерированном World Book нет записей")
+
+    return {
+        "name": str(data.get("name") or f"{proj_name}_Lorebook"),
+        "description": str(data.get("description") or f"World Book для Limerence: {proj_name}"),
+        "scan_depth": safe_int(data.get("scan_depth", 4), 4),
+        "token_budget": safe_int(data.get("token_budget", 4096), 4096),
+        "recursive_scanning": bool(data.get("recursive_scanning", True)),
+        "entries": entries,
+    }
+
+
+async def run_export_worldbook(bot, chat_id: int) -> None:
+    status = await bot.send_message(chat_id=chat_id, text="🌍 Собираю модульный World Book (.json)...")
+    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+    try:
+        proj_name = state.get("active_project") or "World"
+        messages = build_messages_for_role(
+            EXPORT_WORLDBOOK_SYSTEM_PROMPT,
+            extra_user_content=(
+                "Собери полноценный World Book формата SillyTavern / Limerence .json по текущему проекту, "
+                "лору и обсуждению. Верни строго валидный JSON."
+            ),
+        )
+        raw_out, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=8192)
+
+        try:
+            wb = normalize_worldbook(raw_out, proj_name)
+        except Exception:
+            await status.edit_text("🌍 Проверяю и чищу синтаксис JSON...")
+            fix_msgs = [
+                {
+                    "role": "system",
+                    "content": "Fix the JSON syntax errors and return ONLY valid JSON with no markdown or comments.",
+                },
+                {"role": "user", "content": raw_out},
+            ]
+            fixed_out, _ = await call_llm_chain(GEMINI_MODELS, fix_msgs, max_tokens=8192)
+            wb = normalize_worldbook(fixed_out, proj_name)
+
+        serialized = json.dumps(wb, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(serialized) > 2 * 1024 * 1024:
+            raise ValueError("Размер World Book превышает лимит 2 МБ")
+
+        safe_name = re.sub(r"[^\w\-А-Яа-яёЁ]+", "_", proj_name).strip("_") or "World"
+        filename = f"{safe_name}_Lorebook.json"
+        bio = io.BytesIO(serialized)
+        bio.name = filename
+
+        const_count = sum(1 for e in wb["entries"] if e["constant"])
+        await bot.send_document(
+            chat_id=chat_id,
+            document=InputFile(bio, filename=filename),
+            caption=(
+                f"🌍 World Book готов: {len(wb['entries'])} карточек "
+                f"(constant: {const_count}), {len(serialized) // 1024 or 1} КБ "
+                f"({used_model.split('/')[-1]})."
+            ),
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка сборки World Book:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+
+
+# ==============================================================================
+# 9. ОБРАБОТКА PDF (ТЕКСТОВЫЙ СЛОЙ ИЛИ VISION-РАСШИФРОВКА СЕТКИ 3×5)
+# ==============================================================================
+
+async def process_pdf_file(
+    bot,
+    chat_id: int,
+    pdf_bytes: bytes,
+    filename: str,
+    caption: str = "",
+) -> None:
+    status = await bot.send_message(
+        chat_id=chat_id,
+        text=f"📄 Анализирую PDF «{html.escape(filename)}»...",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        num_pages, extracted_text = await asyncio.to_thread(inspect_pdf_sync, pdf_bytes)
+        clean_alnum_len = len(re.sub(r"[\W_]+", "", extracted_text))
+
+        has_good_text = clean_alnum_len >= max(300, num_pages * 120)
+
+        if has_good_text:
+            full_transcript = extracted_text
+            await status.edit_text(
+                f"📄 Найден текстовый слой ({num_pages} стр., {len(full_transcript)} симв.). Передаю команде..."
+            )
+        else:
+            transcript_parts: list[str] = []
+            prev_tail = ""
+
+            for start in range(0, num_pages, PDF_BATCH_SIZE):
+                end = min(start + PDF_BATCH_SIZE, num_pages)
+                page_range_str = f"{start + 1}–{end}" if end - start > 1 else f"{start + 1}"
+                try:
+                    await status.edit_text(
+                        f"📄 Расшифровываю PDF: стр. {page_range_str} из {num_pages}..."
+                    )
+                except BadRequest:
+                    pass
+
+                page_indices = list(range(start, end))
+                rendered_imgs = await asyncio.to_thread(
+                    render_pdf_pages_sync, pdf_bytes, page_indices, PDF_RENDER_MAX_SIDE
+                )
+
+                user_content: list[dict[str, Any]] = [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Расшифруй страницы {page_range_str} из {num_pages} файла {filename}. "
+                            + (
+                                f"Хвост предыдущего блока (НЕ дублируй эти реплики, продолжай строго после них):\n<<<\n{prev_tail}\n>>>"
+                                if prev_tail
+                                else "Это начало файла."
+                            )
+                        ),
+                    }
+                ]
+                for img_b in rendered_imgs:
+                    b64 = base64.b64encode(img_b).decode("ascii")
+                    user_content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                        }
+                    )
+
+                batch_msgs = [
+                    {"role": "system", "content": PDF_TRANSCRIBER_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ]
+                batch_text, _ = await call_llm_chain(GEMINI_MODELS, batch_msgs, max_tokens=8192)
+                transcript_parts.append(batch_text)
+                prev_tail = batch_text[-500:]
+
+            full_transcript = "\n\n".join(transcript_parts).strip()
+
+            stem = Path(filename).stem
+            txt_name = f"{stem}_transcript.txt"
+            bio = io.BytesIO(full_transcript.encode("utf-8"))
+            bio.name = txt_name
+            await bot.send_document(
+                chat_id=chat_id,
+                document=InputFile(bio, filename=txt_name),
+                caption=f"📝 Готовая расшифровка PDF ({num_pages} стр., {len(full_transcript)} симв.).",
+            )
+
+        state["last_transcript"] = full_transcript[:MAX_FILE_CHARS]
+        save_state()
+
+        truncated_note = ""
+        if len(full_transcript) > MAX_FILE_CHARS:
+            truncated_note = f"\n[Текст обрезан по лимиту {MAX_FILE_CHARS} симв. из {len(full_transcript)}]"
+
+        user_prompt = (
+            f"Загружен PDF-файл «{filename}» ({num_pages} стр.).\n"
+            f"{('Комментарий автора: ' + caption) if caption else 'Проанализируй материал: выдели ключевые черты характера, динамику, триггеры, речь и что из этого стоит забрать в карточку героя или World Book.'}\n\n"
+            f"=== ТЕКСТ ИЗ PDF ===\n{full_transcript[:MAX_FILE_CHARS]}{truncated_note}"
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        await run_gemini_turn(bot, chat_id, user_prompt, include_save_transcript=True)
+
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ошибка обработки PDF:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+
+
+# ==============================================================================
+# 10. КОМАНДЫ TELEGRAM
+# ==============================================================================
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    active = state.get("active_project") or "не выбран"
+    text = (
+        f"🖋 **Соавтор-редактор Limerence** готов к работе.\n"
+        f"Активный проект: **{active}**\n\n"
+        "**Команда:**\n"
+        "• Обычное сообщение / фото / альбом / PDF / файл → **Gemini** (главный редактор)\n"
+        "• `/kimi [фокус]` — аудит логики и канона\n"
+        "• `/grok [запрос]` — 18+/21+ профиль, жёсткая речь, обход цензуры (строго по команде)\n"
+        "• `/art [описание]` — генерация внешности (поддерживает 9:16, 16:9, 1:1 и реплай на фото)\n\n"
+        "**Проекты и память:**\n"
+        "• `/proj` — список и переключение проектов\n"
+        "• `/addproj <название> | <текст>` (или с новой строки) — создать проект или добавить в него\n"
+        "• `/addlore <текст>` — добавить запись в лор текущего проекта\n"
+        "• `/showproj` — показать текущий проект и лор\n"
+        "• `/delproj <название>` — удалить проект\n"
+        "• `/memo [текст | clear]` — общие правила автора\n"
+        "• `/undo [N]` — откатить последние N обменов\n"
+        "• `/new` — очистить текущий диалог (проекты и /memo остаются)\n"
+        "• `/backup` — скачать `bot_state.json` (обратная пересылка восстановит базу)\n\n"
+        "**Экспорт под Limerence:**\n"
+        "• `/export_txt` — чистовой промпт персонажа `.txt`\n"
+        "• `/export_json` — World Book SillyTavern `.json`"
+    )
+    await send_formatted(context.bot, update.effective_chat.id, text, reply_markup=main_keyboard())
+
+
+async def cmd_kimi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    focus = " ".join(context.args).strip()
+    await run_kimi_audit(context.bot, update.effective_chat.id, focus=focus)
+
+
+async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    req = " ".join(context.args).strip()
+    await run_grok_turn(context.bot, update.effective_chat.id, custom_request=req)
+
+
+async def cmd_art(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    prompt = " ".join(context.args).strip()
+    ref_bytes: Optional[bytes] = None
+
+    msg = update.message
+    if msg and msg.reply_to_message and msg.reply_to_message.photo:
+        tg_file = await msg.reply_to_message.photo[-1].get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        ref_bytes = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+    elif msg and msg.reply_to_message and msg.reply_to_message.document:
+        doc = msg.reply_to_message.document
+        if (doc.mime_type or "").startswith("image/"):
+            tg_file = await doc.get_file()
+            raw = bytes(await tg_file.download_as_bytearray())
+            ref_bytes = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+
+    await run_art_generation(context.bot, update.effective_chat.id, user_prompt=prompt, ref_bytes=ref_bytes)
+
+
+async def cmd_export_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    await run_export_txt(context.bot, update.effective_chat.id)
+
+
+async def cmd_export_json(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    await run_export_worldbook(context.bot, update.effective_chat.id)
+
+
+async def cmd_proj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    projects = state["projects"]
+    if not projects:
+        await update.message.reply_text(
+            "📁 Полка проектов пуста.\nСоздай первый: `/addproj ИмяПерсонажа | описание`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    names = list(projects.keys())
+    active = state.get("active_project")
+    buttons = []
+    lines = ["📁 **Полка проектов:**"]
+    for idx, name in enumerate(names):
+        mark = "✅ " if name == active else "• "
+        n_len = len(projects[name].get("notes", ""))
+        l_len = len(projects[name].get("lore", ""))
+        lines.append(f"{mark}**{name}** (персонаж: {n_len} симв., лор: {l_len} симв.)")
+        buttons.append([InlineKeyboardButton(f"{'✅ ' if name == active else ''}{name}", callback_data=f"proj:sel:{idx}")])
+
+    await send_formatted(
+        context.bot,
+        update.effective_chat.id,
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+
+    full_text = update.message.text or ""
+    # Убираем саму команду /addproj (с пробелом или переносом строки после неё)
+    raw = re.sub(r"^/addproj(?:@\S+)?[ \t]*\n?", "", full_text, count=1).strip()
+    if not raw:
+        await update.message.reply_text(
+            "Использование:\n"
+            "• `/addproj Название | заметки`\n"
+            "• или с переносом строки:\n"
+            "`/addproj Название`\n`заметки...`\n"
+            "• `/addproj Название` — создать/переключить проект\n"
+            "• или нажми кнопку `📌 В проект` под ответом.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    first_line = raw.splitlines()[0]
+    if "|" in first_line:
+        name, body = [x.strip() for x in raw.split("|", 1)]
+    elif "\n" in raw:
+        name, body = [x.strip() for x in raw.split("\n", 1)]
+    else:
+        name, body = raw.strip(), ""
+
+    if not name:
+        name = ensure_active_project()
+
+    if name not in state["projects"]:
+        state["projects"][name] = {"notes": "", "lore": ""}
+    state["active_project"] = name
+    if body:
+        prev = state["projects"][name]["notes"]
+        state["projects"][name]["notes"] = (prev + "\n\n" + body).strip() if prev else body
+    save_state()
+    await update.message.reply_text(f"📌 Активный проект: {name} (данные сохранены).")
+
+
+async def cmd_addlore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    body = re.sub(r"^/addlore(?:@\S+)?[ \t]*\n?", "", update.message.text or "", count=1).strip()
+    if not body:
+        await update.message.reply_text(
+            "Напиши текст после команды: `/addlore <описание NPC/локации/тайны>`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    proj_name = ensure_active_project()
+    prev = state["projects"][proj_name]["lore"]
+    state["projects"][proj_name]["lore"] = (prev + "\n\n" + body).strip() if prev else body
+    save_state()
+    await update.message.reply_text(f"📚 Добавлено в лор проекта «{proj_name}».")
+
+
+async def cmd_showproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    active = state.get("active_project")
+    if not active or active not in state["projects"]:
+        await update.message.reply_text("📁 Нет активного проекта. Используй /proj или /addproj.")
+        return
+    proj = state["projects"][active]
+    notes = proj.get("notes") or "(пусто)"
+    lore = proj.get("lore") or "(пусто)"
+    full = f"=== ПРОЕКТ: {active} ===\n\n[ПЕРСОНАЖ]\n{notes}\n\n[ЛОР]\n{lore}"
+
+    if len(full) > 6000:
+        bio = io.BytesIO(full.encode("utf-8"))
+        await update.message.reply_document(
+            document=InputFile(bio, filename=f"{active}_dump.txt"),
+            caption=f"📁 Проект «{active}» ({len(full)} симв.).",
+        )
+    else:
+        await send_formatted(
+            context.bot,
+            update.effective_chat.id,
+            f"📁 **Проект: {active}**\n\n**Персонаж:**\n{notes}\n\n**Лор:**\n{lore}",
+        )
+
+
+async def cmd_delproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    name = update.message.text.partition(" ")[2].strip()
+    if not name or name not in state["projects"]:
+        await update.message.reply_text(
+            "Укажи точное название проекта: `/delproj Название` (список в /proj).",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    del state["projects"][name]
+    if state.get("active_project") == name:
+        state["active_project"] = next(iter(state["projects"]), None)
+    save_state()
+    await update.message.reply_text(f"🗑 Проект «{name}» удалён.")
+
+
+async def cmd_memo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    arg = update.message.text.partition(" ")[2].strip()
+    if not arg:
+        if not state["memo"]:
+            await update.message.reply_text(
+                "📝 Список общих правил (/memo) пуст.\nДобавить: `/memo правило`",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        else:
+            lines = "\n".join(f"{i}. {m}" for i, m in enumerate(state["memo"], start=1))
+            await send_formatted(context.bot, update.effective_chat.id, f"📝 **Общие правила (/memo):**\n{lines}")
+        return
+    if arg.lower() in ("clear", "очистить"):
+        state["memo"] = []
+        save_state()
+        await update.message.reply_text("🧹 Общие правила (/memo) очищены.")
+        return
+    state["memo"].append(arg)
+    save_state()
+    await update.message.reply_text(f"📝 Правило добавлено (всего: {len(state['memo'])}).")
+
+
+async def cmd_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    n = 1
+    if context.args and context.args[0].isdigit():
+        n = max(1, int(context.args[0]))
+    remove_count = min(len(state["history"]), n * 2)
+    if remove_count == 0:
+        await update.message.reply_text("История диалога уже пуста.")
+        return
+    state["history"] = state["history"][:-remove_count]
+    save_state()
+    await update.message.reply_text(
+        f"↩️ Откачено сообщений: {remove_count}. Осталось в контексте: {len(state['history'])}."
+    )
+
+
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    state["history"] = []
+    state["last_bot_reply"] = ""
+    save_state()
+    await update.message.reply_text("🧹 Текущий диалог очищен. Полка проектов и /memo сохранены.")
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    save_state()
+    data = STATE_FILE.read_bytes()
+    await update.message.reply_document(
+        document=InputFile(io.BytesIO(data), filename="bot_state.json"),
+        caption="💾 Резервная копия базы. Перешли этот файл боту обратно, чтобы восстановить всё состояние.",
+    )
+
+
+# ==============================================================================
+# 11. CALLBACK-КНОПКИ
+# ==============================================================================
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    chat_id = query.message.chat_id
+
+    if data == "act:kimi":
+        await run_kimi_audit(context.bot, chat_id)
+    elif data == "act:grok":
+        await run_grok_turn(context.bot, chat_id)
+    elif data == "act:round":
+        reply = await run_gemini_turn(
+            context.bot,
+            chat_id,
+            "Продолжи разбор текущей задачи: углубляй психологию, противоречия и крючки под Limerence.",
+        )
+        if reply:
+            await run_kimi_audit(context.bot, chat_id)
+    elif data == "act:save_proj":
+        text = state.get("last_bot_reply", "").strip()
+        if not text:
+            await context.bot.send_message(chat_id, "Нет последнего ответа для сохранения.")
+            return
+        proj_name = ensure_active_project()
+        prev = state["projects"][proj_name]["notes"]
+        state["projects"][proj_name]["notes"] = (prev + "\n\n" + text).strip() if prev else text
+        save_state()
+        await context.bot.send_message(chat_id, f"📌 Ответ подшит в проект «{proj_name}».")
+    elif data == "act:save_lore":
+        text = state.get("last_bot_reply", "").strip()
+        if not text:
+            await context.bot.send_message(chat_id, "Нет последнего ответа для сохранения.")
+            return
+        proj_name = ensure_active_project()
+        prev = state["projects"][proj_name]["lore"]
+        state["projects"][proj_name]["lore"] = (prev + "\n\n" + text).strip() if prev else text
+        save_state()
+        await context.bot.send_message(chat_id, f"📚 Ответ подшит в лор проекта «{proj_name}».")
+    elif data == "act:save_pdf_lore":
+        tr = state.get("last_transcript", "").strip()
+        if not tr:
+            await context.bot.send_message(chat_id, "Нет последней расшифровки PDF.")
+            return
+        proj_name = ensure_active_project()
+        prev = state["projects"][proj_name]["lore"]
+        state["projects"][proj_name]["lore"] = (prev + "\n\n[РАСШИФРОВКА ПРОХОЖДЕНИЯ]\n" + tr).strip() if prev else tr
+        save_state()
+        await context.bot.send_message(chat_id, f"📥 Расшифровка PDF добавлена в лор проекта «{proj_name}».")
+    elif data == "act:art":
+        await run_art_generation(context.bot, chat_id)
+    elif data == "act:exp_menu":
+        try:
+            await query.edit_message_reply_markup(reply_markup=export_keyboard())
+        except BadRequest:
+            pass
+    elif data == "act:exp_back":
+        try:
+            await query.edit_message_reply_markup(reply_markup=main_keyboard())
+        except BadRequest:
+            pass
+    elif data == "act:exp_txt":
+        try:
+            await query.edit_message_reply_markup(reply_markup=main_keyboard())
+        except BadRequest:
+            pass
+        await run_export_txt(context.bot, chat_id)
+    elif data == "act:exp_json":
+        try:
+            await query.edit_message_reply_markup(reply_markup=main_keyboard())
+        except BadRequest:
+            pass
+        await run_export_worldbook(context.bot, chat_id)
+    elif data.startswith("proj:sel:"):
+        idx = int(data.split(":")[2])
+        names = list(state["projects"].keys())
+        if 0 <= idx < len(names):
+            state["active_project"] = names[idx]
+            save_state()
+            await context.bot.send_message(chat_id, f"✅ Активный проект переключён на «{names[idx]}».")
+
+
+# ==============================================================================
+# 12. ОБРАБОТЧИКИ ТЕКСТА, ФОТО, АЛЬБОМОВ И ДОКУМЕНТОВ
+# ==============================================================================
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+    await run_gemini_turn(context.bot, update.effective_chat.id, text)
+
+
+async def flush_album(media_group_id: str, bot) -> None:
+    await asyncio.sleep(ALBUM_DEBOUNCE_SEC)
+    entry = album_buffers.pop(media_group_id, None)
+    if not entry:
+        return
+
+    chat_id = entry["chat_id"]
+    items = entry["items"]
+    captions = [c for _, c in items if c]
+    user_caption = "\n".join(captions).strip()
+
+    vision_content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                f"Автор прислал альбом из {len(items)} фото. Разбери их по номерам (Фото 1, Фото 2, ..., Фото {len(items)}).\n"
+                + (
+                    f"Комментарий автора: {user_caption}"
+                    if user_caption
+                    else "Дай редакторский разбор деталей, внешности, настроения и что взять в анкету/лор."
+                )
+            ),
+        }
+    ]
+    for idx, (raw_bytes, _) in enumerate(items, start=1):
+        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 85)
+        if idx == len(items):
+            LAST_REF_IMAGE_FILE.write_bytes(compressed)
+        b64 = base64.b64encode(compressed).decode("ascii")
+        vision_content.append({"type": "text", "text": f"Фото {idx}:"})
+        vision_content.append(
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+        )
+
+    history_stub = f"[Альбом из {len(items)} фото] {user_caption}".strip()
+    await run_gemini_turn(bot, chat_id, history_stub, vision_content=vision_content)
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+
+    msg = update.message
+    caption = (msg.caption or "").strip()
+    tg_file = await msg.photo[-1].get_file()
+    raw_bytes = bytes(await tg_file.download_as_bytearray())
+
+    if caption.lower().startswith("/art"):
+        art_prompt = caption[4:].strip()
+        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1536, 90)
+        await run_art_generation(context.bot, msg.chat_id, user_prompt=art_prompt, ref_bytes=compressed)
+        return
+
+    if msg.media_group_id:
+        mgid = str(msg.media_group_id)
+        if mgid not in album_buffers:
+            album_buffers[mgid] = {"chat_id": msg.chat_id, "items": [], "task": None}
+        album_buffers[mgid]["items"].append((raw_bytes, caption))
+        old_task = album_buffers[mgid].get("task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+        album_buffers[mgid]["task"] = asyncio.create_task(flush_album(mgid, context.bot))
+        return
+
+    compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 86)
+    LAST_REF_IMAGE_FILE.write_bytes(compressed)
+    b64 = base64.b64encode(compressed).decode("ascii")
+    vision_content = [
+        {
+            "type": "text",
+            "text": caption or "Разбери это изображение с точки зрения персонажа, визуальных деталей и атмосферы для Limerence.",
+        },
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ]
+    await run_gemini_turn(
+        context.bot,
+        msg.chat_id,
+        f"[Фото] {caption}".strip(),
+        vision_content=vision_content,
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+
+    msg = update.message
+    doc = msg.document
+    filename = doc.file_name or "file"
+    ext = Path(filename).suffix.lower()
+    caption = (msg.caption or "").strip()
+
+    # Проверка лимита Telegram Bot API (20 МБ)
+    if doc.file_size and doc.file_size > MAX_TG_FILE_SIZE:
+        size_mb = doc.file_size / (1024 * 1024)
+        await msg.reply_text(
+            f"⚠️ Файл «{filename}» слишком большой ({size_mb:.1f} МБ). "
+            "Telegram Bot API разрешает ботам скачивать файлы до 20 МБ — сожми PDF или разбей его на 2 части."
+        )
+        return
+
+    try:
+        tg_file = await doc.get_file()
+        raw_bytes = bytes(await tg_file.download_as_bytearray())
+    except Exception as e:
+        await msg.reply_text(
+            f"⚠️ Не удалось скачать файл «{html.escape(filename)}»:\n<code>{short_err(e)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # 1. Восстановление резервной копии (включая bot_state (1).json и т. п.)
+    if "bot_state" in filename.lower() and ext == ".json":
+        try:
+            restored = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(restored, dict) or "projects" not in restored:
+                raise ValueError("Неверная структура bot_state.json")
+            base = default_state()
+            base.update(restored)
+            global state
+            state = base
+            save_state()
+            await msg.reply_text(
+                f"✅ База восстановлена из «{filename}»! Проектов: {len(state['projects'])}, "
+                f"активный: {state.get('active_project') or 'нет'}, "
+                f"правил /memo: {len(state.get('memo', []))}."
+            )
+            return
+        except Exception as e:
+            await msg.reply_text(f"⚠️ Не удалось восстановить бэкап: {short_err(e)}")
+            return
+
+    # 2. PDF (текст или скриншоты 3×5)
+    if ext == ".pdf" or doc.mime_type == "application/pdf":
+        await process_pdf_file(context.bot, msg.chat_id, raw_bytes, filename, caption=caption)
+        return
+
+    # 3. Картинка, отправленная как документ
+    if (doc.mime_type or "").startswith("image/"):
+        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 86)
+        if caption.lower().startswith("/art"):
+            await run_art_generation(context.bot, msg.chat_id, user_prompt=caption[4:].strip(), ref_bytes=compressed)
+            return
+        b64 = base64.b64encode(compressed).decode("ascii")
+        vision_content = [
+            {"type": "text", "text": caption or f"Разбери изображение ({filename})."},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
+        await run_gemini_turn(
+            context.bot,
+            msg.chat_id,
+            f"[Файл-фото {filename}] {caption}".strip(),
+            vision_content=vision_content,
+        )
+        return
+
+    # 4. Текстовые форматы (.txt, .md, .json, .csv, .srt) до 60 000 символов
+    if ext in {".txt", ".md", ".json", ".csv", ".srt"}:
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp1251"):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            text = raw_bytes.decode("utf-8", errors="replace")
+
+        truncated = ""
+        if len(text) > MAX_FILE_CHARS:
+            truncated = f"\n[Обрезано по лимиту {MAX_FILE_CHARS} симв. из {len(text)}]"
+            text = text[:MAX_FILE_CHARS]
+
+        user_prompt = (
+            f"Загружен файл «{filename}».\n"
+            f"{('Запрос автора: ' + caption) if caption else 'Проанализируй файл и встрой в нашу работу над персонажем/лором.'}\n\n"
+            f"=== СОДЕРЖИМОЕ ФАЙЛА ===\n{text}{truncated}"
+        )
+        await run_gemini_turn(context.bot, msg.chat_id, user_prompt)
+        return
+
+    await msg.reply_text(
+        "⚠️ Формат не поддерживается. Принимаю: фото/альбомы, .pdf, .txt, .md, .json, .csv, .srt и bot_state.json."
+    )
+
+
+# ==============================================================================
+# 13. ЗАПУСК ПРИЛОЖЕНИЯ
+# ==============================================================================
+
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "Справка и меню"),
+            BotCommand("kimi", "Аудит логики и канона (Kimi)"),
+            BotCommand("grok", "18+/речь и обход цензуры (Grok)"),
+            BotCommand("art", "Генерация/перерисовка внешности"),
+            BotCommand("proj", "Полка проектов и переключение"),
+            BotCommand("addproj", "Создать или дополнить проект"),
+            BotCommand("addlore", "Добавить запись в лор проекта"),
+            BotCommand("showproj", "Показать активный проект"),
+            BotCommand("delproj", "Удалить проект"),
+            BotCommand("memo", "Общие правила автора"),
+            BotCommand("export_txt", "Экспорт промпта персонажа (.txt)"),
+            BotCommand("export_json", "Экспорт World Book (.json)"),
+            BotCommand("undo", "Откатить N шагов диалога"),
+            BotCommand("new", "Очистить текущий диалог"),
+            BotCommand("backup", "Скачать резервную копию"),
+        ]
+    )
+
+
+def main() -> None:
+    if not TELEGRAM_TOKEN:
+        raise RuntimeError("Не задана переменная окружения TELEGRAM_TOKEN")
+    if not ROUTMY_API_KEY:
+        raise RuntimeError("Не задана переменная окружения ROUTMY_API_KEY")
+
+    load_state()
+
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(post_init).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("kimi", cmd_kimi))
+    app.add_handler(CommandHandler("grok", cmd_grok))
+    app.add_handler(CommandHandler("art", cmd_art))
+    app.add_handler(CommandHandler("proj", cmd_proj))
+    app.add_handler(CommandHandler("addproj", cmd_addproj))
+    app.add_handler(CommandHandler("addlore", cmd_addlore))
+    app.add_handler(CommandHandler("showproj", cmd_showproj))
+    app.add_handler(CommandHandler("delproj", cmd_delproj))
+    app.add_handler(CommandHandler("memo", cmd_memo))
+    app.add_handler(CommandHandler("export_txt", cmd_export_txt))
+    app.add_handler(CommandHandler("export_json", cmd_export_json))
+    app.add_handler(CommandHandler("undo", cmd_undo))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    logger.info("Бот запущен...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
