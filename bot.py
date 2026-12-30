@@ -6,13 +6,14 @@ import json
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 import cv2
-import fitz  # PyMuPDF
 import httpx
 import numpy as np
+import pymupdf as fitz
 from openai import AsyncOpenAI
 from telegram import (
     BotCommand,
@@ -54,6 +55,8 @@ for _part in ALLOWED_USER_ID_RAW.replace(";", ",").split(","):
         ALLOWED_USER_IDS.add(int(_part))
 
 STATE_FILE = Path("bot_state.json")
+REFS_DIR = Path("refs")
+REFS_DIR.mkdir(exist_ok=True)
 LAST_REF_IMAGE_FILE = Path("last_ref.jpg")
 
 # Цепочки автоподмены (fallback) через rout.my
@@ -87,6 +90,7 @@ MAX_PROJ_NOTES_CHARS = 90_000
 MAX_PROJ_LORE_CHARS = 100_000
 MAX_HISTORY_MESSAGES = 28
 MAX_HISTORY_CHARS = 120_000
+MAX_PROJECT_REFS = 4
 PDF_BATCH_SIZE = 3
 PDF_RENDER_MAX_SIDE = 1800
 ALBUM_DEBOUNCE_SEC = 2.0
@@ -177,6 +181,17 @@ GROK_SYSTEM_PROMPT = f"""Ты — Grok, специалист без цензур
 - Готовые вставки для карточки персонажа оборачивай в ```...``` для быстрого копирования.
 """
 
+ART_DIRECTOR_SYSTEM_PROMPT = """You are an elite cinematic Art Director writing English prompts for GPT Image based on the active character sheet, world lore, recent conversation, and any attached reference images.
+
+CRITICAL RULES:
+1. GPT Image has ZERO memory of the chat, lore, or character names! NEVER rely on bare names (like "Kleon" or "Klepa") without describing exactly what they look like.
+2. Always pull the EXACT species, creature anatomy (e.g., mutant moth, wings, antennae, fur/chitin, size), human facial features, hair, eyes, scars, age, clothing, posture, and environment directly from the project materials, lore, and recent conversation.
+3. If reference images are attached, carefully inspect them and keep their exact likeness, faces, species, colors, and signature details consistent in the new scene.
+4. Translate the user's scene request (or the latest discussed scene if no specific scene is given) into ONE cohesive, grounded, cinematic English visual prompt: subjects and their interaction, detailed physical appearance, specific setting/lair details, lighting, mood, lens/camera framing.
+5. Respect requested framing (vertical 9:16 portrait, horizontal 16:9 wide shot, or 1:1 square).
+6. Output ONLY the final English prompt (concise, vivid, ~450–900 characters). No markdown, no explanations, no Russian text.
+"""
+
 PDF_TRANSCRIBER_SYSTEM_PROMPT = """Ты — точный расшифровщик скриншотов прохождений визуальных новелл (например, «Клуб Романтики»).
 Тебе передают страницы PDF, на которых часто расположена сетка галереи телефона (например 3×5 мелких кадров со скриншотами диалогов).
 
@@ -254,13 +269,13 @@ EXPORT_WORLDBOOK_SYSTEM_PROMPT = """Ты — архитектор World Book (Lo
 """
 
 # ==============================================================================
-# 3. СОСТОЯНИЕ И ХРАНИЛИЩЕ (bot_state.json)
+# 3. СОСТОЯНИЕ И ХРАНИЛИЩЕ (bot_state.json + refs/)
 # ==============================================================================
 
 def default_state() -> dict[str, Any]:
     return {
         "active_project": None,
-        "projects": {},  # name -> {"notes": str, "lore": str}
+        "projects": {},  # name -> {"notes": str, "lore": str, "refs": list[{"file": str, "label": str}]}
         "memo": [],      # list[str]
         "history": [],   # list[{"role": "user"|"assistant", "content": str, "author": str}]
         "last_bot_reply": "",
@@ -278,6 +293,11 @@ def load_state() -> None:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             base = default_state()
             base.update(data)
+            for proj in base.get("projects", {}).values():
+                if isinstance(proj, dict):
+                    proj.setdefault("notes", "")
+                    proj.setdefault("lore", "")
+                    proj.setdefault("refs", [])
             state = base
             logger.info("Состояние загружено из %s", STATE_FILE)
         except Exception as e:
@@ -298,16 +318,83 @@ def save_state() -> None:
 def ensure_active_project() -> str:
     active = state.get("active_project")
     if active and active in state["projects"]:
+        state["projects"][active].setdefault("refs", [])
         return active
     if state["projects"]:
         first_name = next(iter(state["projects"]))
         state["active_project"] = first_name
+        state["projects"][first_name].setdefault("refs", [])
         save_state()
         return first_name
-    state["projects"]["Черновик"] = {"notes": "", "lore": ""}
+    state["projects"]["Черновик"] = {"notes": "", "lore": "", "refs": []}
     state["active_project"] = "Черновик"
     save_state()
     return "Черновик"
+
+
+def save_project_refs(images: list[bytes], label: str = "") -> tuple[str, int]:
+    """Сохраняет референсы в активный проект (до MAX_PROJECT_REFS штук)."""
+    proj_name = ensure_active_project()
+    refs = state["projects"][proj_name].setdefault("refs", [])
+    REFS_DIR.mkdir(exist_ok=True)
+
+    for idx, img_bytes in enumerate(images, start=1):
+        fname = f"ref_{uuid.uuid4().hex[:10]}.jpg"
+        fpath = REFS_DIR / fname
+        fpath.write_bytes(img_bytes)
+        item_label = label.strip() if label.strip() else f"Референс {len(refs) + 1}"
+        if len(images) > 1 and label.strip():
+            item_label = f"{label.strip()} ({idx})"
+        refs.append({"file": str(fpath), "label": item_label})
+
+    # Храним максимум MAX_PROJECT_REFS последних рефов, старые удаляем с диска
+    while len(refs) > MAX_PROJECT_REFS:
+        old = refs.pop(0)
+        try:
+            Path(old["file"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    save_state()
+    return proj_name, len(refs)
+
+
+def load_active_project_refs() -> list[tuple[bytes, str]]:
+    """Загружает сохранённые референсы активного проекта."""
+    active = state.get("active_project")
+    if not active or active not in state["projects"]:
+        return []
+    refs = state["projects"][active].setdefault("refs", [])
+    loaded: list[tuple[bytes, str]] = []
+    valid_refs: list[dict[str, str]] = []
+    for item in refs:
+        p = Path(item.get("file", ""))
+        if p.exists():
+            try:
+                loaded.append((p.read_bytes(), item.get("label") or "Референс"))
+                valid_refs.append(item)
+            except Exception:
+                pass
+    if len(valid_refs) != len(refs):
+        state["projects"][active]["refs"] = valid_refs
+        save_state()
+    return loaded
+
+
+def clear_active_project_refs() -> tuple[Optional[str], int]:
+    active = state.get("active_project")
+    if not active or active not in state["projects"]:
+        return None, 0
+    refs = state["projects"][active].setdefault("refs", [])
+    count = len(refs)
+    for item in refs:
+        try:
+            Path(item.get("file", "")).unlink(missing_ok=True)
+        except Exception:
+            pass
+    state["projects"][active]["refs"] = []
+    save_state()
+    return active, count
 
 
 def trim_history() -> None:
@@ -526,16 +613,48 @@ def compress_image_cv2(img_bytes: bytes, max_side: int = 1600, quality: int = 86
     return buf.tobytes() if ok else img_bytes
 
 
-def detect_image_size(text: str) -> Optional[str]:
-    """Определяет размер картинки для GPT Image по соотношению сторон в запросе."""
+def stitch_reference_images_cv2(images: list[bytes], target_h: int = 768) -> bytes:
+    """Склеивает 2+ референса в один реф-лист (резерв, если прокси не принимает список файлов)."""
+    decoded = []
+    for raw in images:
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        im = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if im is not None:
+            h, w = im.shape[:2]
+            scale = target_h / float(h)
+            resized = cv2.resize(im, (max(1, int(w * scale)), target_h), interpolation=cv2.INTER_AREA)
+            decoded.append(resized)
+    if not decoded:
+        return images[0]
+    if len(decoded) == 1:
+        ok, buf = cv2.imencode(".jpg", decoded[0], [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        return buf.tobytes() if ok else images[0]
+
+    sep = np.full((target_h, 12, 3), 240, dtype=np.uint8)
+    pieces = []
+    for idx, im in enumerate(decoded):
+        if idx > 0:
+            pieces.append(sep)
+        pieces.append(im)
+    canvas = np.hstack(pieces)
+    h, w = canvas.shape[:2]
+    if w > 1800:
+        scale = 1800.0 / float(w)
+        canvas = cv2.resize(canvas, (1800, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    return buf.tobytes() if ok else images[0]
+
+
+def detect_size_candidates(text: str) -> tuple[list[Optional[str]], str]:
+    """Возвращает цепочку подходящих размеров GPT Image и текстовую подсказку формата."""
     t = text.lower()
-    if re.search(r"\b9\s*[:xх/]\s*16\b", t):
-        return "1024x1536"
-    if re.search(r"\b16\s*[:xх/]\s*9\b", t):
-        return "1536x1024"
-    if re.search(r"\b1\s*[:xх/]\s*1\b", t):
-        return "1024x1024"
-    return None
+    if re.search(r"\b9\s*[:xх/]\s*16\b", t) or "вертикальн" in t:
+        return ["1024x1536", "1024x1792", None], "Vertical 9:16 portrait composition"
+    if re.search(r"\b16\s*[:xх/]\s*9\b", t) or "горизонтальн" in t:
+        return ["1536x1024", "1792x1024", None], "Wide horizontal 16:9 cinematic composition"
+    if re.search(r"\b1\s*[:xх/]\s*1\b", t) or "квадрат" in t:
+        return ["1024x1024", None], "Square 1:1 composition"
+    return [None], ""
 
 
 async def extract_image_bytes(img_resp: Any) -> bytes:
@@ -641,54 +760,123 @@ async def call_llm_chain(
 
 async def generate_image_chain(
     prompt: str,
-    ref_image_bytes: Optional[bytes] = None,
+    ref_images: Optional[list[bytes]] = None,
     raw_prompt: str = "",
-) -> tuple[bytes, str]:
-    """Генерация/перерисовка через GPT Image с автоопределением size и откатом без size при 400/422."""
-    size = detect_image_size(f"{raw_prompt} {prompt}")
+) -> tuple[bytes, str, bool]:
+    """
+    Генерация/перерисовка через GPT Image:
+    - Автоопределение формата (9:16, 16:9, 1:1) с откатом размера при 400/422.
+    - Поддержка 1 или нескольких референсов (список файлов -> склейка реф-листа -> fallback на generate).
+    Возвращает (bytes, model_id, used_refs_in_edit).
+    """
+    size_candidates, _ = detect_size_candidates(f"{raw_prompt} {prompt}")
     errors: list[str] = []
 
-    async def _invoke(model_id: str, req_size: Optional[str]) -> Any:
-        kwargs: dict[str, Any] = {"model": model_id, "prompt": prompt}
-        if req_size:
-            kwargs["size"] = req_size
-        if ref_image_bytes:
-            kwargs["image"] = ("reference.jpg", ref_image_bytes, "image/jpeg")
-            return await ai_client.images.edit(**kwargs)
-        return await ai_client.images.generate(**kwargs)
-
-    for model_id in IMAGE_MODELS:
-        try:
+    async def _try_sizes(call_fn) -> Any:
+        last_exc: Optional[Exception] = None
+        for sz in size_candidates:
             try:
-                resp = await _invoke(model_id, size)
+                return await call_fn(sz)
             except Exception as e:
+                last_exc = e
                 status_code = getattr(e, "status_code", None)
                 err_str = str(e)
-                is_size_rejection = bool(
-                    size
-                    and (
-                        status_code in (400, 422)
-                        or "400" in err_str
-                        or "422" in err_str
-                    )
+                is_size_err = sz is not None and (
+                    status_code in (400, 422) or "400" in err_str or "422" in err_str
                 )
-                if is_size_rejection:
-                    logger.warning(
-                        "Модель %s отклонила size=%s (%s), повторяю без size",
-                        model_id,
-                        size,
-                        status_code or "400/422",
-                    )
-                    resp = await _invoke(model_id, None)
-                else:
-                    raise
+                if is_size_err:
+                    logger.warning("Отклонён size=%s (%s), пробую следующий размер", sz, status_code or "400/422")
+                    continue
+                raise
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("Нет доступных вариантов размера")
 
+    # 1. Если есть референсы — пробуем images.edit
+    if ref_images:
+        stitched_cache: Optional[bytes] = None
+        for model_id in IMAGE_MODELS:
+            try:
+                if len(ref_images) == 1:
+                    async def _edit_one(sz: Optional[str]):
+                        kw: dict[str, Any] = {
+                            "model": model_id,
+                            "image": ("reference.jpg", ref_images[0], "image/jpeg"),
+                            "prompt": prompt,
+                        }
+                        if sz:
+                            kw["size"] = sz
+                        return await ai_client.images.edit(**kw)
+
+                    resp = await _try_sizes(_edit_one)
+                else:
+                    # Сначала пробуем передать все референсы списком
+                    try:
+                        async def _edit_multi(sz: Optional[str]):
+                            img_list = [
+                                (f"ref_{i + 1}.jpg", b, "image/jpeg")
+                                for i, b in enumerate(ref_images)
+                            ]
+                            kw: dict[str, Any] = {
+                                "model": model_id,
+                                "image": img_list,
+                                "prompt": prompt,
+                            }
+                            if sz:
+                                kw["size"] = sz
+                            return await ai_client.images.edit(**kw)
+
+                        resp = await _try_sizes(_edit_multi)
+                    except Exception as multi_err:
+                        logger.warning(
+                            "Multi-ref images.edit на %s не прошёл (%s), склеиваю реф-лист",
+                            model_id,
+                            short_err(multi_err, 120),
+                        )
+                        if stitched_cache is None:
+                            stitched_cache = await asyncio.to_thread(stitch_reference_images_cv2, ref_images)
+                        sheet_prompt = (
+                            "Using the exact subjects and likeness from the attached reference sheet, "
+                            "create ONE single unified cinematic photograph (NOT a collage, NOT split-screen, "
+                            "NOT multiple panels): " + prompt
+                        )
+
+                        async def _edit_sheet(sz: Optional[str]):
+                            kw: dict[str, Any] = {
+                                "model": model_id,
+                                "image": ("ref_sheet.jpg", stitched_cache, "image/jpeg"),
+                                "prompt": sheet_prompt,
+                            }
+                            if sz:
+                                kw["size"] = sz
+                            return await ai_client.images.edit(**kw)
+
+                        resp = await _try_sizes(_edit_sheet)
+
+                img_bytes = await extract_image_bytes(resp)
+                return img_bytes, model_id, True
+            except Exception as e:
+                err_txt = short_err(e, limit=180)
+                logger.warning("Image edit %s упал: %s", model_id, err_txt)
+                errors.append(f"edit:{model_id}: {err_txt}")
+
+    # 2. Обычная генерация (или fallback, если images.edit не поддерживается прокси)
+    for model_id in IMAGE_MODELS:
+        try:
+            async def _gen(sz: Optional[str]):
+                kw: dict[str, Any] = {"model": model_id, "prompt": prompt}
+                if sz:
+                    kw["size"] = sz
+                return await ai_client.images.generate(**kw)
+
+            resp = await _try_sizes(_gen)
             img_bytes = await extract_image_bytes(resp)
-            return img_bytes, model_id
+            return img_bytes, model_id, False
         except Exception as e:
             err_txt = short_err(e, limit=180)
-            logger.warning("Image-модель %s упала: %s", model_id, err_txt)
-            errors.append(f"{model_id}: {err_txt}")
+            logger.warning("Image generate %s упал: %s", model_id, err_txt)
+            errors.append(f"gen:{model_id}: {err_txt}")
+
     raise RuntimeError("Генерация изображения не удалась: " + " | ".join(errors))
 
 
@@ -720,20 +908,20 @@ def build_messages_for_role(
 def main_keyboard(include_save_transcript: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("🧐 Kimi: аудит", callback_data="act:kimi"),
-            InlineKeyboardButton("🔥 Grok: 18+/речь", callback_data="act:grok"),
-            InlineKeyboardButton("🤝 Gemini + Kimi", callback_data="act:round"),
+            InlineKeyboardButton("🧐 Kimi", callback_data="act:kimi"),
+            InlineKeyboardButton("🔥 Grok", callback_data="act:grok"),
+            InlineKeyboardButton("🤝 Раунд", callback_data="act:round"),
         ],
         [
-            InlineKeyboardButton("📌 В проект", callback_data="act:save_proj"),
-            InlineKeyboardButton("📚 В лор", callback_data="act:save_lore"),
+            InlineKeyboardButton("📌 Проект", callback_data="act:save_proj"),
+            InlineKeyboardButton("📚 Лор", callback_data="act:save_lore"),
             InlineKeyboardButton("🎨 Арт", callback_data="act:art"),
-            InlineKeyboardButton("📦 Экспорт ▾", callback_data="act:exp_menu"),
+            InlineKeyboardButton("📦 Файлы", callback_data="act:exp_menu"),
         ],
     ]
     if include_save_transcript:
         rows.append(
-            [InlineKeyboardButton("📥 Всю расшифровку PDF в лор", callback_data="act:save_pdf_lore")]
+            [InlineKeyboardButton("📥 Весь PDF в лор", callback_data="act:save_pdf_lore")]
         )
     return InlineKeyboardMarkup(rows)
 
@@ -860,46 +1048,87 @@ async def run_art_generation(
     bot,
     chat_id: int,
     user_prompt: str = "",
-    ref_bytes: Optional[bytes] = None,
+    ref_items: Optional[list[tuple[bytes, str]]] = None,
 ) -> None:
-    status = await bot.send_message(chat_id=chat_id, text="🎨 Готовлю промпт и рисую внешность...")
+    """
+    Контекстная генерация фото:
+    1) Gemini как арт-директор читает проект, лор, историю чата + смотрит референсы.
+    2) Превращает имена и сцену в точный английский визуальный промпт.
+    3) Отправляет промпт + референсы в GPT Image.
+    """
+    status = await bot.send_message(
+        chat_id=chat_id,
+        text="🎨 Gemini собирает визуальный промпт по контексту и анкете...",
+    )
     await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     try:
-        if not user_prompt:
-            distill_messages = build_messages_for_role(
-                "You convert character descriptions into one crisp, cinematic photorealistic English prompt for GPT Image. Output ONLY the image prompt, no commentary.",
-                extra_user_content=(
-                    "Составь один детальный английский промпт для портрета/внешности главного персонажа "
-                    "из текущего проекта и обсуждения (черты лица, глаза, волосы, одежда, освещение, атмосфера)."
-                ),
-            )
-            final_prompt, _ = await call_llm_chain(GEMINI_MODELS, distill_messages, max_tokens=600)
-        else:
-            if re.search(r"[а-яА-ЯёЁ]", user_prompt):
-                tr_messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Translate and polish the user's image generation or edit request into crisp English "
-                            "for GPT Image. Keep every visual detail intact. Output ONLY the prompt."
-                        ),
-                    },
-                    {"role": "user", "content": user_prompt},
-                ]
-                final_prompt, _ = await call_llm_chain(GEMINI_MODELS, tr_messages, max_tokens=600)
-            else:
-                final_prompt = user_prompt
+        # Проверяем, не попросил ли автор отключить сохранённые рефы
+        clean_prompt = user_prompt.strip()
+        disable_saved_refs = bool(re.search(r"\b(без\s+реф\w*|noref)\b", clean_prompt, flags=re.IGNORECASE))
+        if disable_saved_refs:
+            clean_prompt = re.sub(r"\b(без\s+реф\w*|noref)\b", "", clean_prompt, flags=re.IGNORECASE).strip()
 
-        await status.edit_text("🎨 Генерирую изображение через GPT Image...")
-        img_bytes, used_model = await generate_image_chain(
+        active_refs: list[tuple[bytes, str]] = []
+        if ref_items:
+            active_refs = ref_items[:MAX_PROJECT_REFS]
+        elif not disable_saved_refs:
+            active_refs = load_active_project_refs()[:MAX_PROJECT_REFS]
+
+        _, aspect_hint = detect_size_candidates(clean_prompt)
+
+        scene_instruction = (
+            f"ЗАПРОС АВТОРА НА КАДР: {clean_prompt}"
+            if clean_prompt
+            else "ЗАПРОС АВТОРА: Сделай атмосферный кинематографичный кадр по последней обсуждаемой сцене и внешности персонажей из контекста."
+        )
+        if aspect_hint:
+            scene_instruction += f"\nФОРМАТ КАДРА: {aspect_hint}."
+
+        if active_refs:
+            ref_desc = ", ".join(f"Реф {i + 1}: {lbl}" for i, (_, lbl) in enumerate(active_refs))
+            scene_instruction += (
+                f"\nПРИКРЕПЛЁННЫЕ РЕФЕРЕНСЫ ({len(active_refs)} шт.: {ref_desc}). "
+                "Обязательно сохрани их точную внешность, вид и черты, объединив их в единую живую сцену по контексту!"
+            )
+
+        scene_instruction += (
+            "\nНАПОМИНАНИЕ: GPT Image НЕ знает имён и не видел чат! Расшифруй КАЖДОГО упомянутого персонажа "
+            "(вид/мутации/черты лица/одежда) и локацию прямо в тексте английского промпта."
+        )
+
+        if active_refs:
+            director_content: Any = [{"type": "text", "text": scene_instruction}]
+            for i, (img_b, lbl) in enumerate(active_refs, start=1):
+                b64 = base64.b64encode(img_b).decode("ascii")
+                director_content.append({"type": "text", "text": f"Reference {i} ({lbl}):"})
+                director_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                )
+        else:
+            director_content = scene_instruction
+
+        director_messages = build_messages_for_role(
+            ART_DIRECTOR_SYSTEM_PROMPT,
+            extra_user_content=director_content,
+        )
+        final_prompt, _ = await call_llm_chain(GEMINI_MODELS, director_messages, max_tokens=800)
+
+        ref_note = f" (с {len(active_refs)} реф.)" if active_refs else ""
+        await status.edit_text(f"🎨 Генерирую кадр через GPT Image{ref_note}...")
+
+        ref_bytes_list = [b for b, _ in active_refs] if active_refs else None
+        img_bytes, used_model, used_edit = await generate_image_chain(
             final_prompt,
-            ref_image_bytes=ref_bytes,
-            raw_prompt=user_prompt,
+            ref_images=ref_bytes_list,
+            raw_prompt=clean_prompt,
         )
         LAST_REF_IMAGE_FILE.write_bytes(img_bytes)
 
         short_model = used_model.split("/")[-1]
-        caption = f"🎨 <b>{html.escape(short_model)}</b>\n<code>{html.escape(final_prompt[:850])}</code>"
+        mode_tag = f" · рефов: {len(active_refs)}" if (active_refs and used_edit) else (
+            " · по описанию рефов" if active_refs else ""
+        )
+        caption = f"🎨 <b>{html.escape(short_model)}{mode_tag}</b>\n<code>{html.escape(final_prompt[:840])}</code>"
         await bot.send_photo(
             chat_id=chat_id,
             photo=InputFile(io.BytesIO(img_bytes), filename="character_art.png"),
@@ -1186,26 +1415,26 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
     active = state.get("active_project") or "не выбран"
+    refs_count = len(load_active_project_refs()) if state.get("active_project") else 0
     text = (
         f"🖋 **Соавтор-редактор Limerence** готов к работе.\n"
-        f"Активный проект: **{active}**\n\n"
+        f"Активный проект: **{active}** (рефов: {refs_count})\n\n"
         "**Команда:**\n"
-        "• Обычное сообщение / фото / альбом / PDF / файл → **Gemini** (главный редактор)\n"
+        "• Текст / фото / альбом / PDF / файл → **Gemini** (главный редактор)\n"
         "• `/kimi [фокус]` — аудит логики и канона\n"
-        "• `/grok [запрос]` — 18+/21+ профиль, жёсткая речь, обход цензуры (строго по команде)\n"
-        "• `/art [описание]` — генерация внешности (поддерживает 9:16, 16:9, 1:1 и реплай на фото)\n\n"
+        "• `/grok [запрос]` — 18+/21+ профиль, жёсткая речь, обход цензуры\n"
+        "• `/art [сцена]` — фото по контексту чата, анкете и рефам (9:16, 16:9, 1:1; добавь `без рефов`, чтобы рисовать с нуля)\n"
+        "• `/ref [имя]` — сохранить референс(ы) в проект (подпись к фото/альбому или реплай на фото)\n"
+        "• `/refs` / `/clearrefs` — посмотреть или очистить рефы проекта\n\n"
         "**Проекты и память:**\n"
         "• `/proj` — список и переключение проектов\n"
-        "• `/addproj <название> | <текст>` (или с новой строки) — создать проект или добавить в него\n"
-        "• `/addlore <текст>` — добавить запись в лор текущего проекта\n"
-        "• `/showproj` — показать текущий проект и лор\n"
-        "• `/delproj <название>` — удалить проект\n"
-        "• `/memo [текст | clear]` — общие правила автора\n"
-        "• `/undo [N]` — откатить последние N обменов\n"
-        "• `/new` — очистить текущий диалог (проекты и /memo остаются)\n"
-        "• `/backup` — скачать `bot_state.json` (обратная пересылка восстановит базу)\n\n"
+        "• `/addproj <название> | <текст>` (или с новой строки)\n"
+        "• `/addlore <текст>` — добавить запись в лор\n"
+        "• `/showproj` / `/delproj <название>`\n"
+        "• `/memo [текст | clear]` — общие правила\n"
+        "• `/undo [N]` / `/new` / `/backup`\n\n"
         "**Экспорт под Limerence:**\n"
-        "• `/export_txt` — чистовой промпт персонажа `.txt`\n"
+        "• `/export_txt` — чистовой промпт `.txt`\n"
         "• `/export_json` — World Book SillyTavern `.json`"
     )
     await send_formatted(context.bot, update.effective_chat.id, text, reply_markup=main_keyboard())
@@ -1229,21 +1458,88 @@ async def cmd_art(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
     prompt = " ".join(context.args).strip()
-    ref_bytes: Optional[bytes] = None
+    ref_items: Optional[list[tuple[bytes, str]]] = None
 
     msg = update.message
     if msg and msg.reply_to_message and msg.reply_to_message.photo:
         tg_file = await msg.reply_to_message.photo[-1].get_file()
         raw = bytes(await tg_file.download_as_bytearray())
-        ref_bytes = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+        compressed = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+        ref_items = [(compressed, "Референс из ответа")]
     elif msg and msg.reply_to_message and msg.reply_to_message.document:
         doc = msg.reply_to_message.document
         if (doc.mime_type or "").startswith("image/"):
             tg_file = await doc.get_file()
             raw = bytes(await tg_file.download_as_bytearray())
-            ref_bytes = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+            compressed = await asyncio.to_thread(compress_image_cv2, raw, 1536, 90)
+            ref_items = [(compressed, doc.file_name or "Референс")]
 
-    await run_art_generation(context.bot, update.effective_chat.id, user_prompt=prompt, ref_bytes=ref_bytes)
+    await run_art_generation(context.bot, update.effective_chat.id, user_prompt=prompt, ref_items=ref_items)
+
+
+async def cmd_ref(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    label = " ".join(context.args).strip()
+    msg = update.message
+    raw: Optional[bytes] = None
+
+    if msg and msg.reply_to_message and msg.reply_to_message.photo:
+        tg_file = await msg.reply_to_message.photo[-1].get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+    elif msg and msg.reply_to_message and msg.reply_to_message.document:
+        doc = msg.reply_to_message.document
+        if (doc.mime_type or "").startswith("image/"):
+            tg_file = await doc.get_file()
+            raw = bytes(await tg_file.download_as_bytearray())
+
+    if raw is None:
+        await update.message.reply_text(
+            "📎 Как сохранить референс в проект:\n"
+            "• Отправь 1 фото или альбом с подписью `/ref Клеон и Клёпа`\n"
+            "• Или ответь реплаем `/ref Клеон` на любое фото в чате.\n"
+            "Потом при любом `/art` или кнопке 🎨 Арт бот сам подтянет сохранённые рефы и контекст сцены.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    compressed = await asyncio.to_thread(compress_image_cv2, raw, 1400, 88)
+    proj_name, total = save_project_refs([compressed], label=label)
+    await update.message.reply_text(
+        f"🖼 Референс сохранён в проект «{proj_name}» (всего рефов: {total}/{MAX_PROJECT_REFS})."
+    )
+
+
+async def cmd_refs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    active = state.get("active_project")
+    if not active or active not in state["projects"]:
+        await update.message.reply_text("📁 Нет активного проекта. Используй /proj или /addproj.")
+        return
+    refs = load_active_project_refs()
+    if not refs:
+        await update.message.reply_text(
+            f"🖼 В проекте «{active}» нет сохранённых референсов.\n"
+            "Пришли фото или альбом с подписью `/ref Имя персонажа`.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    lines = [f"🖼 **Референсы проекта «{active}» ({len(refs)}/{MAX_PROJECT_REFS}):**"]
+    for i, (_, lbl) in enumerate(refs, start=1):
+        lines.append(f"{i}. {lbl}")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗑 Очистить рефы", callback_data="ref:clear")]])
+    await send_formatted(context.bot, update.effective_chat.id, "\n".join(lines), reply_markup=kb)
+
+
+async def cmd_clearrefs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    proj_name, count = clear_active_project_refs()
+    if not proj_name:
+        await update.message.reply_text("📁 Нет активного проекта.")
+        return
+    await update.message.reply_text(f"🧹 Референсы проекта «{proj_name}» очищены (удалено: {count}).")
 
 
 async def cmd_export_txt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1277,7 +1573,8 @@ async def cmd_proj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         mark = "✅ " if name == active else "• "
         n_len = len(projects[name].get("notes", ""))
         l_len = len(projects[name].get("lore", ""))
-        lines.append(f"{mark}**{name}** (персонаж: {n_len} симв., лор: {l_len} симв.)")
+        r_len = len(projects[name].get("refs", []))
+        lines.append(f"{mark}**{name}** (анкета: {n_len}, лор: {l_len}, рефы: {r_len})")
         buttons.append([InlineKeyboardButton(f"{'✅ ' if name == active else ''}{name}", callback_data=f"proj:sel:{idx}")])
 
     await send_formatted(
@@ -1293,7 +1590,6 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return await reject_unauthorized(update)
 
     full_text = update.message.text or ""
-    # Убираем саму команду /addproj (с пробелом или переносом строки после неё)
     raw = re.sub(r"^/addproj(?:@\S+)?[ \t]*\n?", "", full_text, count=1).strip()
     if not raw:
         await update.message.reply_text(
@@ -1302,7 +1598,7 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "• или с переносом строки:\n"
             "`/addproj Название`\n`заметки...`\n"
             "• `/addproj Название` — создать/переключить проект\n"
-            "• или нажми кнопку `📌 В проект` под ответом.",
+            "• или нажми кнопку `📌 Проект` под ответом.",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
@@ -1319,7 +1615,9 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         name = ensure_active_project()
 
     if name not in state["projects"]:
-        state["projects"][name] = {"notes": "", "lore": ""}
+        state["projects"][name] = {"notes": "", "lore": "", "refs": []}
+    else:
+        state["projects"][name].setdefault("refs", [])
     state["active_project"] = name
     if body:
         prev = state["projects"][name]["notes"]
@@ -1355,19 +1653,20 @@ async def cmd_showproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     proj = state["projects"][active]
     notes = proj.get("notes") or "(пусто)"
     lore = proj.get("lore") or "(пусто)"
-    full = f"=== ПРОЕКТ: {active} ===\n\n[ПЕРСОНАЖ]\n{notes}\n\n[ЛОР]\n{lore}"
+    refs_cnt = len(load_active_project_refs())
+    full = f"=== ПРОЕКТ: {active} (рефов: {refs_cnt}) ===\n\n[ПЕРСОНАЖ]\n{notes}\n\n[ЛОР]\n{lore}"
 
     if len(full) > 6000:
         bio = io.BytesIO(full.encode("utf-8"))
         await update.message.reply_document(
             document=InputFile(bio, filename=f"{active}_dump.txt"),
-            caption=f"📁 Проект «{active}» ({len(full)} симв.).",
+            caption=f"📁 Проект «{active}» ({len(full)} симв., рефов: {refs_cnt}).",
         )
     else:
         await send_formatted(
             context.bot,
             update.effective_chat.id,
-            f"📁 **Проект: {active}**\n\n**Персонаж:**\n{notes}\n\n**Лор:**\n{lore}",
+            f"📁 **Проект: {active}** (рефов: {refs_cnt})\n\n**Персонаж:**\n{notes}\n\n**Лор:**\n{lore}",
         )
 
 
@@ -1381,6 +1680,11 @@ async def cmd_delproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             parse_mode=ParseMode.MARKDOWN,
         )
         return
+    for item in state["projects"][name].get("refs", []):
+        try:
+            Path(item.get("file", "")).unlink(missing_ok=True)
+        except Exception:
+            pass
     del state["projects"][name]
     if state.get("active_project") == name:
         state["active_project"] = next(iter(state["projects"]), None)
@@ -1528,6 +1832,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except BadRequest:
             pass
         await run_export_worldbook(context.bot, chat_id)
+    elif data == "ref:clear":
+        proj_name, count = clear_active_project_refs()
+        if proj_name:
+            await context.bot.send_message(chat_id, f"🧹 Референсы проекта «{proj_name}» очищены (удалено: {count}).")
     elif data.startswith("proj:sel:"):
         idx = int(data.split(":")[2])
         names = list(state["projects"].keys())
@@ -1561,11 +1869,38 @@ async def flush_album(media_group_id: str, bot) -> None:
     captions = [c for _, c in items if c]
     user_caption = "\n".join(captions).strip()
 
+    compressed_list: list[bytes] = []
+    for raw_bytes, _ in items:
+        comp = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1500, 86)
+        compressed_list.append(comp)
+    if compressed_list:
+        LAST_REF_IMAGE_FILE.write_bytes(compressed_list[-1])
+
+    # 1. Альбом с подписью /ref ... — сохраняем референсы в проект
+    if user_caption.lower().startswith("/ref"):
+        label = re.sub(r"^/ref(?:@\S+)?", "", user_caption, count=1, flags=re.IGNORECASE).strip()
+        proj_name, total = save_project_refs(compressed_list, label=label)
+        await bot.send_message(
+            chat_id,
+            f"🖼 Сохранено референсов: {len(compressed_list)} в проект «{proj_name}» "
+            f"(всего: {total}/{MAX_PROJECT_REFS}). Теперь /art и кнопка 🎨 Арт будут учитывать их вместе с контекстом!",
+        )
+        return
+
+    # 2. Альбом с подписью /art ... — генерация сцены по всем фото из альбома + контексту
+    if user_caption.lower().startswith("/art"):
+        art_prompt = re.sub(r"^/art(?:@\S+)?", "", user_caption, count=1, flags=re.IGNORECASE).strip()
+        ref_items = [(b, f"Референс {i + 1}") for i, b in enumerate(compressed_list[:MAX_PROJECT_REFS])]
+        await run_art_generation(bot, chat_id, user_prompt=art_prompt, ref_items=ref_items)
+        return
+
+    # 3. Обычный альбом — на разбор Gemini по номерам
     vision_content: list[dict[str, Any]] = [
         {
             "type": "text",
             "text": (
-                f"Автор прислал альбом из {len(items)} фото. Разбери их по номерам (Фото 1, Фото 2, ..., Фото {len(items)}).\n"
+                f"Автор прислал альбом из {len(compressed_list)} фото. Разбери их по номерам "
+                f"(Фото 1, Фото 2, ..., Фото {len(compressed_list)}).\n"
                 + (
                     f"Комментарий автора: {user_caption}"
                     if user_caption
@@ -1574,17 +1909,14 @@ async def flush_album(media_group_id: str, bot) -> None:
             ),
         }
     ]
-    for idx, (raw_bytes, _) in enumerate(items, start=1):
-        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 85)
-        if idx == len(items):
-            LAST_REF_IMAGE_FILE.write_bytes(compressed)
-        b64 = base64.b64encode(compressed).decode("ascii")
+    for idx, comp in enumerate(compressed_list, start=1):
+        b64 = base64.b64encode(comp).decode("ascii")
         vision_content.append({"type": "text", "text": f"Фото {idx}:"})
         vision_content.append(
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
         )
 
-    history_stub = f"[Альбом из {len(items)} фото] {user_caption}".strip()
+    history_stub = f"[Альбом из {len(compressed_list)} фото] {user_caption}".strip()
     await run_gemini_turn(bot, chat_id, history_stub, vision_content=vision_content)
 
 
@@ -1597,12 +1929,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     tg_file = await msg.photo[-1].get_file()
     raw_bytes = bytes(await tg_file.download_as_bytearray())
 
-    if caption.lower().startswith("/art"):
-        art_prompt = caption[4:].strip()
-        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1536, 90)
-        await run_art_generation(context.bot, msg.chat_id, user_prompt=art_prompt, ref_bytes=compressed)
-        return
-
+    # Сначала проверяем альбом (чтобы /art и /ref на пачку фото собирались целиком!)
     if msg.media_group_id:
         mgid = str(msg.media_group_id)
         if mgid not in album_buffers:
@@ -1614,8 +1941,27 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         album_buffers[mgid]["task"] = asyncio.create_task(flush_album(mgid, context.bot))
         return
 
-    compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 86)
+    compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1536, 88)
     LAST_REF_IMAGE_FILE.write_bytes(compressed)
+
+    if caption.lower().startswith("/ref"):
+        label = re.sub(r"^/ref(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip()
+        proj_name, total = save_project_refs([compressed], label=label)
+        await msg.reply_text(
+            f"🖼 Референс сохранён в проект «{proj_name}» (всего: {total}/{MAX_PROJECT_REFS})."
+        )
+        return
+
+    if caption.lower().startswith("/art"):
+        art_prompt = re.sub(r"^/art(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip()
+        await run_art_generation(
+            context.bot,
+            msg.chat_id,
+            user_prompt=art_prompt,
+            ref_items=[(compressed, "Прикреплённый референс")],
+        )
+        return
+
     b64 = base64.b64encode(compressed).decode("ascii")
     vision_content = [
         {
@@ -1642,7 +1988,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     ext = Path(filename).suffix.lower()
     caption = (msg.caption or "").strip()
 
-    # Проверка лимита Telegram Bot API (20 МБ)
     if doc.file_size and doc.file_size > MAX_TG_FILE_SIZE:
         size_mb = doc.file_size / (1024 * 1024)
         await msg.reply_text(
@@ -1669,6 +2014,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 raise ValueError("Неверная структура bot_state.json")
             base = default_state()
             base.update(restored)
+            for proj in base.get("projects", {}).values():
+                if isinstance(proj, dict):
+                    proj.setdefault("refs", [])
             global state
             state = base
             save_state()
@@ -1689,9 +2037,22 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     # 3. Картинка, отправленная как документ
     if (doc.mime_type or "").startswith("image/"):
-        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1600, 86)
+        compressed = await asyncio.to_thread(compress_image_cv2, raw_bytes, 1536, 88)
+        if caption.lower().startswith("/ref"):
+            label = re.sub(r"^/ref(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip() or Path(filename).stem
+            proj_name, total = save_project_refs([compressed], label=label)
+            await msg.reply_text(
+                f"🖼 Референс сохранён в проект «{proj_name}» (всего: {total}/{MAX_PROJECT_REFS})."
+            )
+            return
         if caption.lower().startswith("/art"):
-            await run_art_generation(context.bot, msg.chat_id, user_prompt=caption[4:].strip(), ref_bytes=compressed)
+            art_prompt = re.sub(r"^/art(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip()
+            await run_art_generation(
+                context.bot,
+                msg.chat_id,
+                user_prompt=art_prompt,
+                ref_items=[(compressed, filename)],
+            )
             return
         b64 = base64.b64encode(compressed).decode("ascii")
         vision_content = [
@@ -1746,7 +2107,10 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Справка и меню"),
             BotCommand("kimi", "Аудит логики и канона (Kimi)"),
             BotCommand("grok", "18+/речь и обход цензуры (Grok)"),
-            BotCommand("art", "Генерация/перерисовка внешности"),
+            BotCommand("art", "Фото по контексту, анкете и рефам"),
+            BotCommand("ref", "Сохранить референс в проект"),
+            BotCommand("refs", "Список референсов проекта"),
+            BotCommand("clearrefs", "Очистить референсы проекта"),
             BotCommand("proj", "Полка проектов и переключение"),
             BotCommand("addproj", "Создать или дополнить проект"),
             BotCommand("addlore", "Добавить запись в лор проекта"),
@@ -1776,6 +2140,9 @@ def main() -> None:
     app.add_handler(CommandHandler("kimi", cmd_kimi))
     app.add_handler(CommandHandler("grok", cmd_grok))
     app.add_handler(CommandHandler("art", cmd_art))
+    app.add_handler(CommandHandler("ref", cmd_ref))
+    app.add_handler(CommandHandler("refs", cmd_refs))
+    app.add_handler(CommandHandler("clearrefs", cmd_clearrefs))
     app.add_handler(CommandHandler("proj", cmd_proj))
     app.add_handler(CommandHandler("addproj", cmd_addproj))
     app.add_handler(CommandHandler("addlore", cmd_addlore))
