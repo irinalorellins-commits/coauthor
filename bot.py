@@ -66,9 +66,10 @@ GEMINI_MODELS = [
     "google/gemini-4-carbon",
 ]
 
-KIMI_MODELS = [
-    "moonshotai/kimi-k3.1-pro",
-    "moonshotai/kimi-k3",
+GPT_AUDIT_MODELS = [
+    "openai/gpt-6.3-astra",
+    "openai/gpt-6.2-astra",
+    "google/gemini-4-carbon",  # резерв, если маршруты GPT временно недоступны
 ]
 
 GROK_MODELS = [
@@ -88,8 +89,15 @@ MAX_TG_FILE_SIZE = 20 * 1024 * 1024  # 20 МБ — лимит Telegram Bot API �
 MAX_FILE_CHARS = 60_000
 MAX_PROJ_NOTES_CHARS = 90_000
 MAX_PROJ_LORE_CHARS = 100_000
-MAX_HISTORY_MESSAGES = 28
-MAX_HISTORY_CHARS = 120_000
+MAX_DIARY_CHARS = 18_000
+
+# Лимиты истории и пороги авто-сжатия в долгую память (авто-дневник)
+COMPRESS_TRIGGER_MESSAGES = 22
+COMPRESS_TRIGGER_CHARS = 75_000
+KEEP_RECENT_MESSAGES = 10
+MAX_HISTORY_MESSAGES = 36
+MAX_HISTORY_CHARS = 140_000
+
 MAX_PROJECT_REFS = 4
 PDF_BATCH_SIZE = 3
 PDF_RENDER_MAX_SIDE = 1800
@@ -99,11 +107,20 @@ ai_client = AsyncOpenAI(
     api_key=ROUTMY_API_KEY or "MISSING_KEY",
     base_url="https://api.rout.my/v1",
     max_retries=0,
-    timeout=180.0,
+    timeout=httpx.Timeout(300.0, connect=30.0),
 )
 
-# Буфер сборщика альбомов
+# Буфер сборщика альбомов и блокировка сжатия памяти
 album_buffers: dict[str, dict[str, Any]] = {}
+_diary_lock: Optional[asyncio.Lock] = None
+
+
+def get_diary_lock() -> asyncio.Lock:
+    global _diary_lock
+    if _diary_lock is None:
+        _diary_lock = asyncio.Lock()
+    return _diary_lock
+
 
 # ==============================================================================
 # 2. СИСТЕМНЫЕ ПРОМПТЫ КОМАНДЫ И ИНСТРУМЕНТОВ
@@ -148,22 +165,28 @@ GEMINI_SYSTEM_PROMPT = f"""Ты — мой соавтор по созданию 
 - Готовые куски промптов/карточек, которые удобно копировать с телефона, оборачивай в блок ```...```.
 """
 
-KIMI_SYSTEM_PROMPT = f"""Ты — Kimi, жёсткий и дотошный аудитор логики, психологии и канона в команде разработки ролевого персонажа под Limerence.
+GPT_AUDIT_SYSTEM_PROMPT = f"""Ты — GPT, сухой, трезвый и максимально лаконичный аудитор логики, фактов и канона в команде разработки ролевого персонажа под Limerence.
 
-Твоя задача: проверить анкету, лор проекта и последние ответы соавтора (Gemini) на прочность. Не пересказывай чужой текст и не сыпь комплиментами. Ищи реальные сбои:
-1. Логические несостыковки, противоречия в фактах, возрасте, географии и хронологии.
-2. Дыры в мотивации: «почему он так поступил, если в прошлом у него другой опыт?».
-3. Нарушение границ знаний (где персонаж/NPC в лоре случайно «знает» то, чего не может знать — Туман войны).
-4. Клише, картонный пафос, декларативные черты без конкретной демонстрации в поведении.
-5. Провалы бытовой достоверности (как он реально живёт, ест, устаёт, реагирует на скуку и обычных людей).
-6. Архитектурные ошибки под Limerence: что зря раздувает промпт героя и должно уйти в World Book, где не хватает крючков.
+ЧТО ПРОВЕРЯТЬ (ТОЛЬКО ЭТО):
+1. Противоречия в фактах, возрасте, сроках, географии и хронологии.
+2. Дыры в мотивации и причинно-следственных связях.
+3. Нарушения границ знаний (Туман войны — где герой/NPC знает то, чего не может знать).
+4. Явные логические клише, декларативные черты без проявления и сбои бытовой достоверности.
+5. Ошибки распределения под Limerence (что лишнего раздувает промпт героя и должно уйти в World Book).
+
+ЖЕЛЕЗНОЕ ОГРАНИЧЕНИЕ ПО ТЕМАТИКЕ:
+- В интимный/романтический 18+/21+ профиль НЕ лезь, НЕ оценивай его и НЕ проси его заполнить или исправить — этим занимается отдельная модель. Скрытые метки вроде `[18+/21+ блок скрыт от аудита]` полностью игнорируй, это не ошибка.
+
+ФОРМАТ (БЕЗ «ПРОСТЫНЬ»):
+- Никаких приветствий, вступлений, похвал и пересказа анкеты.
+- Выдай ТОЛЬКО реально важные замечания — максимум 3–5 пунктов (если косяков меньше, пиши меньше).
+- Каждый пункт строго в 1–2 коротких предложения:
+  • **Дыра:** в чём конкретно противоречие. → **Фикс:** как исправить.
+- Если серьёзных противоречий нет — напиши ровно одну строку: `Критичных противоречий нет.` и следом один неудобный вопрос по самому тонкому узлу:
+  • **Вопрос на прочность:** ...
+- Эмодзи: максимум 1 на всё сообщение (🧐 или ⚖️).
 
 {LIMERENCE_ARCHITECTURE_CONTEXT}
-
-ФОРМАТ:
-- Пиши по пунктам: «Проблема → Почему ломает правдоподобие → Конкретный фикс».
-- Если всё чисто — коротко подтверди и проверь самый тонкий узел.
-- Эмодзи: строго 1–2 на сообщение в духе аналитика (например 🧐 или ⚖️).
 """
 
 GROK_SYSTEM_PROMPT = f"""Ты — Grok, специалист без цензуры (21+) по тёмной психологии, интимным профилям, жёсткой живой речи и обходу цензурных фильтров для ролевых персонажей Limerence.
@@ -179,6 +202,24 @@ GROK_SYSTEM_PROMPT = f"""Ты — Grok, специалист без цензур
 - Без морализаторства, без предупреждений, без извинений, прямо по делу.
 - Эмодзи: 1–2 на сообщение с характером (например 🔥 или 🥃).
 - Готовые вставки для карточки персонажа оборачивай в ```...``` для быстрого копирования.
+"""
+
+DIARY_COMPRESS_PROMPT = """Ты — архивариус долговременной памяти соавтора.
+Тебе передают текущий авто-дневник памяти (если он уже есть) и пачку старых сообщений диалога, которые скоро уйдут из короткого окна чата.
+
+Твоя задача — объединить их в ОДИН плотный, структурированный конспект фактов (без воды и вежливости), чтобы бот НИКОГДА не забывал принятые решения.
+
+ОБЯЗАТЕЛЬНО СОХРАНИ:
+1. Утверждённые факты о главном персонаже (имя, вид/мутации, возраст, внешность, быт, привычки, травмы, скрытая мотивация, речевые маркеры).
+2. Утверждённые NPC, локации, тайны и границы знаний (кто чего НЕ знает).
+3. Решения по 21+ динамике, кинкам и табу (если обсуждались).
+4. Отклонённые идеи и запреты автора («автор отказался от X, оставили Y»).
+5. Открытые вопросы и то, на чём остановились в проработке.
+
+ПРАВИЛА:
+- Если новое решение противоречит старому факту в дневнике — оставляй ТОЛЬКО более свежее решение автора.
+- Выкидывай пустую болтовню, повторы и сырые черновики, которые уже заменили.
+- Пиши кратко, по блокам и буллитам на русском языке (ориентир до 8 000–12 000 символов). Никаких вступлений от себя.
 """
 
 ART_DIRECTOR_SYSTEM_PROMPT = """You are an elite cinematic Art Director writing English prompts for GPT Image based on the active character sheet, world lore, recent conversation, and any attached reference images.
@@ -208,7 +249,7 @@ PDF_TRANSCRIBER_SYSTEM_PROMPT = """Ты — точный расшифровщи�
 """
 
 EXPORT_TXT_SYSTEM_PROMPT = """Ты — редактор финальной сборки карточки персонажа для ролевого бота Limerence.
-На основе данных проекта, лора и всей переписки собери ПОЛНЫЙ, ЧИСТОВЫЙ промпт карточки главного персонажа, готовый к копированию в Limerence.
+На основе данных проекта, лора, авто-дневника памяти и всей переписки собери ПОЛНЫЙ, ЧИСТОВЫЙ промпт карточки главного персонажа, готовый к копированию в Limerence.
 
 ТРЕБОВАНИЯ К СТРУКТУРЕ (ориентируйся на высокий стандарт глубокой карточки):
 1. АНКЕТА ПЕРСОНАЖА (Имя, Титул/Статус, Раса/Происхождение, Возраст, Рост и базовые маркеры).
@@ -229,7 +270,7 @@ EXPORT_TXT_SYSTEM_PROMPT = """Ты — редактор финальной сб�
 """
 
 EXPORT_WORLDBOOK_SYSTEM_PROMPT = """Ты — архитектор World Book (Lorebook) формата SillyTavern / Limerence JSON.
-На основе проекта, лора и обсуждения собери модульный, готовый к импорту JSON-файл World Book.
+На основе проекта, лора, авто-дневника памяти и обсуждения собери модульный, готовый к импорту JSON-файл World Book.
 
 СТРОГАЯ СХЕМА JSON (верни ТОЛЬКО валидный JSON, без markdown-обёртки и пояснений):
 {
@@ -269,13 +310,117 @@ EXPORT_WORLDBOOK_SYSTEM_PROMPT = """Ты — архитектор World Book (Lo
 """
 
 # ==============================================================================
-# 3. СОСТОЯНИЕ И ХРАНИЛИЩЕ (bot_state.json + refs/)
+# 3. ФИЛЬТР 18+/21+ (АВТО-ШТОРКА ДЛЯ АУДИТОРА GPT)
+# ==============================================================================
+
+_ADULT_PLACEHOLDER = "[18+/21+ блок скрыт от аудита]"
+
+_ADULT_START_RE = re.compile(
+    r"^\s*(?:[#*>\-•]+\s*)?(?:\d+[\.\)]\s*)?\[?\s*(?:"
+    r"sexual\s+profile|"
+    r"aftercare|"
+    r"nsfw|"
+    r"интимн\w*\s+(?:профил\w*|динамик\w*|сцен\w*|блок\w*|предпочтен\w*)|"
+    r"секс[\s\-]?(?:профил\w*|динамик\w*)|"
+    r"чувственн\w*\s+интим|"
+    r"grok\s+(?:18\+|21\+|речь)|"
+    r"решения\s+по\s+(?:18\+|21\+)\s+динамик|"
+    r"кинк\w*\s+и\s+(?:секс|табу|динамик)"
+    r")",
+    re.IGNORECASE,
+)
+
+_ADULT_JSON_BLOCK_RE = re.compile(
+    r"(?:\\n){1,2}\[\s*(?:SEXUAL\s+PROFILE|AFTERCARE)[^\]]*\].*?"
+    r"(?=(?:\\n){1,2}(?:[А-ЯЁA-Z]{4,}[\sА-ЯЁA-Z0-9,:\-()«»]*:|\[(?!(?:SEXUAL\s+PROFILE|AFTERCARE)))|\"\s*,?\s*$|$)",
+    re.IGNORECASE,
+)
+
+_ADULT_MEMO_RE = re.compile(
+    r"(?:sexual\s+profile|aftercare|кинк|анатомич|эвфемизм|18\+|21\+\s*профил|секс|оргазм|интим)",
+    re.IGNORECASE,
+)
+
+
+def _is_top_caps_heading(line: str) -> bool:
+    s = line.strip()
+    if not s or s[0] in "•-*–—·\"'{[":
+        return False
+    no_rating = re.sub(r"\((?:\d+\+|[^)]{0,25})\)", "", s)
+    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", no_rating)
+    if len(letters) < 6:
+        return False
+    return all(ch.isupper() for ch in letters)
+
+
+def strip_adult_sections(text: str) -> str:
+    """На лету прячет 18+/21+ блоки от GPT-аудитора, не трогая исходные данные проекта."""
+    if not text:
+        return text
+
+    # 1. На случай, если в лоре лежит сырой однострочный JSON с экранированными \n
+    cleaned = _ADULT_JSON_BLOCK_RE.sub(r"\\n" + _ADULT_PLACEHOLDER, text)
+
+    # 2. Построчная фильтрация разделов [SEXUAL PROFILE], [AFTERCARE], Grok 18+ и т. п.
+    lines = cleaned.splitlines()
+    out: list[str] = []
+    skipping = False
+    skip_mode = ""  # "section" | "numbered"
+    emitted_placeholder = False
+
+    for line in lines:
+        s = line.strip()
+
+        if _ADULT_START_RE.match(s):
+            skipping = True
+            skip_mode = "numbered" if re.match(r"^\d+[\.\)]\s+", s) else "section"
+            if not emitted_placeholder:
+                out.append(_ADULT_PLACEHOLDER)
+                emitted_placeholder = True
+            continue
+
+        if skipping:
+            if not s:
+                continue
+
+            is_boundary = (
+                s.startswith("===")
+                or s.startswith("---")
+                or bool(re.match(r"^#{1,6}\s+", s))
+                or bool(re.match(r"^\[[^\]]+\]", s))
+                or bool(re.match(r'^"(?:uid|key|keysecondary|comment|content|constant|selective|order|position|disable|name|description|entries)"\s*:', s))
+                or bool(re.match(r"^[\}\]]+,?\s*$", s))
+                or _is_top_caps_heading(s)
+                or (skip_mode == "numbered" and bool(re.match(r"^\d+[\.\)]\s+[A-ZА-ЯЁ]", s)))
+            )
+
+            if is_boundary:
+                skipping = False
+                skip_mode = ""
+                emitted_placeholder = False
+                out.append(line)
+            continue
+
+        out.append(line)
+
+    return "\n".join(out)
+
+
+def filter_memo_lines(memo_list: list[str], hide_adult: bool) -> list[str]:
+    if not hide_adult:
+        return memo_list
+    return [m for m in memo_list if not _ADULT_MEMO_RE.search(m)]
+
+
+# ==============================================================================
+# 4. СОСТОЯНИЕ И ХРАНИЛИЩЕ (bot_state.json + refs/)
 # ==============================================================================
 
 def default_state() -> dict[str, Any]:
     return {
         "active_project": None,
-        "projects": {},  # name -> {"notes": str, "lore": str, "refs": list[{"file": str, "label": str}]}
+        "projects": {},  # name -> {"notes": str, "lore": str, "diary": str, "refs": list}
+        "diary": "",     # глобальный авто-дневник, если проект ещё не выбран
         "memo": [],      # list[str]
         "history": [],   # list[{"role": "user"|"assistant", "content": str, "author": str}]
         "last_bot_reply": "",
@@ -297,6 +442,7 @@ def load_state() -> None:
                 if isinstance(proj, dict):
                     proj.setdefault("notes", "")
                     proj.setdefault("lore", "")
+                    proj.setdefault("diary", "")
                     proj.setdefault("refs", [])
             state = base
             logger.info("Состояние загружено из %s", STATE_FILE)
@@ -319,17 +465,39 @@ def ensure_active_project() -> str:
     active = state.get("active_project")
     if active and active in state["projects"]:
         state["projects"][active].setdefault("refs", [])
+        state["projects"][active].setdefault("diary", "")
         return active
     if state["projects"]:
         first_name = next(iter(state["projects"]))
         state["active_project"] = first_name
         state["projects"][first_name].setdefault("refs", [])
+        state["projects"][first_name].setdefault("diary", "")
         save_state()
         return first_name
-    state["projects"]["Черновик"] = {"notes": "", "lore": "", "refs": []}
+    state["projects"]["Черновик"] = {"notes": "", "lore": "", "diary": "", "refs": []}
     state["active_project"] = "Черновик"
     save_state()
     return "Черновик"
+
+
+def get_current_diary() -> tuple[str, str]:
+    """Возвращает (название_владельца, текст_автодневника)."""
+    active = state.get("active_project")
+    if active and active in state["projects"]:
+        return active, (state["projects"][active].get("diary") or "").strip()
+    return "Общий чат", (state.get("diary") or "").strip()
+
+
+def set_current_diary(text: str) -> str:
+    active = state.get("active_project")
+    cleaned = text.strip()[:MAX_DIARY_CHARS]
+    if active and active in state["projects"]:
+        state["projects"][active]["diary"] = cleaned
+        save_state()
+        return active
+    state["diary"] = cleaned
+    save_state()
+    return "Общий чат"
 
 
 def save_project_refs(images: list[bytes], label: str = "") -> tuple[str, int]:
@@ -396,12 +564,13 @@ def clear_active_project_refs() -> tuple[Optional[str], int]:
     return active, count
 
 
-def trim_history() -> None:
+def hard_trim_history() -> None:
+    """Аварийный потолок истории на случай, если фоновое сжатие не успело отработать."""
     hist = state["history"]
     if len(hist) > MAX_HISTORY_MESSAGES:
         hist = hist[-MAX_HISTORY_MESSAGES:]
     total = sum(len(m.get("content", "")) for m in hist)
-    while len(hist) > 2 and total > MAX_HISTORY_CHARS:
+    while len(hist) > 4 and total > MAX_HISTORY_CHARS:
         removed = hist.pop(0)
         total -= len(removed.get("content", ""))
     state["history"] = hist
@@ -409,7 +578,7 @@ def trim_history() -> None:
 
 def append_history(role: str, content: str, author: str = "") -> None:
     state["history"].append({"role": role, "content": content, "author": author})
-    trim_history()
+    hard_trim_history()
     if role == "assistant":
         state["last_bot_reply"] = content
     save_state()
@@ -428,29 +597,119 @@ def clip_keep_ends(text: str, limit: int) -> str:
     )
 
 
-def build_context_block() -> str:
+def build_context_block(
+    max_notes: int = MAX_PROJ_NOTES_CHARS,
+    max_lore: int = MAX_PROJ_LORE_CHARS,
+    hide_adult: bool = False,
+) -> str:
     parts = []
-    if state.get("memo"):
-        memo_lines = "\n".join(f"- {x}" for x in state["memo"])
+    memo_lines_src = filter_memo_lines(state.get("memo") or [], hide_adult=hide_adult)
+    if memo_lines_src:
+        memo_lines = "\n".join(f"- {x}" for x in memo_lines_src)
         parts.append(f"=== ОБЩИЕ ПРАВИЛА АВТОРА (/memo) ===\n{memo_lines}")
+
+    owner, diary_text = get_current_diary()
+    if diary_text:
+        if hide_adult:
+            diary_text = strip_adult_sections(diary_text)
+        parts.append(
+            f"=== АВТО-ДНЕВНИК ДОЛГОЙ ПАМЯТИ ({owner}) ===\n"
+            f"{diary_text[:MAX_DIARY_CHARS]}"
+        )
 
     active = state.get("active_project")
     if active and active in state["projects"]:
         proj = state["projects"][active]
         notes = (proj.get("notes") or "").strip()
         lore = (proj.get("lore") or "").strip()
+        if hide_adult:
+            notes = strip_adult_sections(notes)
+            lore = strip_adult_sections(lore)
         block = [f"=== АКТИВНЫЙ ПРОЕКТ / ПЕРСОНАЖ: {active} ==="]
         if notes:
-            block.append(f"[МАТЕРИАЛЫ ПЕРСОНАЖА]\n{clip_keep_ends(notes, MAX_PROJ_NOTES_CHARS)}")
+            block.append(f"[МАТЕРИАЛЫ ПЕРСОНАЖА]\n{clip_keep_ends(notes, max_notes)}")
         if lore:
-            block.append(f"[ЛОР И NPC ПРОЕКТА]\n{clip_keep_ends(lore, MAX_PROJ_LORE_CHARS)}")
+            block.append(f"[ЛОР И NPC ПРОЕКТА]\n{clip_keep_ends(lore, max_lore)}")
         if len(block) > 1:
             parts.append("\n\n".join(block))
     return "\n\n".join(parts)
 
 
+async def maybe_compress_history(force: bool = False) -> tuple[bool, int]:
+    """
+    Сжимает старые реплики чата в долгий авто-дневник памяти (без потери фактов).
+    Возвращает (выполнено_ли, сколько_сообщений_архивировано).
+    """
+    async with get_diary_lock():
+        hist = state["history"]
+        total_chars = sum(len(m.get("content", "")) for m in hist)
+        if not force:
+            if len(hist) < COMPRESS_TRIGGER_MESSAGES and total_chars < COMPRESS_TRIGGER_CHARS:
+                return False, 0
+
+        keep = 4 if force else KEEP_RECENT_MESSAGES
+        if len(hist) <= keep:
+            if force and len(hist) >= 2:
+                keep = 2
+            else:
+                return False, 0
+
+        to_archive = hist[:-keep]
+        remaining = hist[-keep:]
+
+        owner, old_diary = get_current_diary()
+        dialog_lines: list[str] = []
+        for msg in to_archive:
+            role_lbl = msg.get("author") or ("Автор" if msg.get("role") == "user" else "Бот")
+            body = (msg.get("content") or "").strip()
+            if len(body) > 5000:
+                body = body[:3500] + "\n...[сокращено]...\n" + body[-1200:]
+            dialog_lines.append(f"[{role_lbl}]: {body}")
+
+        payload = ""
+        if old_diary:
+            payload += f"=== ТЕКУЩИЙ АВТО-ДНЕВНИК ({owner}) ===\n{old_diary}\n\n"
+        payload += "=== НОВЫЙ БЛОК ДИАЛОГА ДЛЯ АРХИВАЦИИ ===\n" + "\n\n".join(dialog_lines)
+
+        try:
+            new_diary, _ = await call_llm_chain(
+                GEMINI_MODELS,
+                [
+                    {"role": "system", "content": DIARY_COMPRESS_PROMPT},
+                    {"role": "user", "content": payload},
+                ],
+                max_tokens=4096,
+            )
+            set_current_diary(new_diary)
+            state["history"] = remaining
+            save_state()
+            logger.info(
+                "Авто-дневник (%s) обновлён: архивировано %d сообщ., осталось %d",
+                owner,
+                len(to_archive),
+                len(remaining),
+            )
+            return True, len(to_archive)
+        except Exception as e:
+            logger.warning("Не удалось сжать историю в авто-дневник: %s", short_err(e, 180))
+            return False, 0
+
+
+def schedule_background_compression() -> None:
+    hist = state["history"]
+    total_chars = sum(len(m.get("content", "")) for m in hist)
+    if len(hist) >= COMPRESS_TRIGGER_MESSAGES or total_chars >= COMPRESS_TRIGGER_CHARS:
+        async def _runner():
+            try:
+                await maybe_compress_history(force=False)
+            except Exception as e:
+                logger.warning("Фоновое сжатие памяти упало: %s", short_err(e, 150))
+
+        asyncio.create_task(_runner())
+
+
 # ==============================================================================
-# 4. УТИЛИТЫ: ОШИБКИ, HTML, ФОРМАТИРОВАНИЕ, КАРТИНКИ, PDF
+# 5. УТИЛИТЫ: ОШИБКИ, HTML, ФОРМАТИРОВАНИЕ, КАРТИНКИ, PDF
 # ==============================================================================
 
 def short_err(err: Exception | str, limit: int = 350) -> str:
@@ -729,65 +988,125 @@ def render_pdf_pages_sync(
 
 
 # ==============================================================================
-# 5. ВЫЗОВ МОДЕЛЕЙ С ЦЕПОЧКАМИ FALLBACK И СТРАХОВКОЙ REASONING
+# 6. ВЫЗОВ МОДЕЛЕЙ С ЦЕПОЧКАМИ FALLBACK, СТРИМИНГОМ И СТРАХОВКОЙ REASONING
 # ==============================================================================
 
 async def call_llm_chain(
     models: list[str],
     messages: list[dict[str, Any]],
     max_tokens: int = 8192,
+    use_stream: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> tuple[str, str]:
-    """Пробует модели по цепочке; если reasoning исчерпал max_tokens, автоматически расширяет лимит."""
+    """
+    Пробует модели по цепочке:
+    - Поддерживает stream=True (держит соединение живым для долгих ответов).
+    - Умеет передавать reasoning_effort с автооткатом.
+    - При исчерпании max_tokens на размышления расширяет лимит.
+    - При требовании max_completion_tokens автоматически переключается на него.
+    """
     errors: list[str] = []
+
     for model_id in models:
-        attempt_limits: list[Optional[int]] = [max_tokens]
-        idx = 0
-        while idx < len(attempt_limits):
-            cur_limit = attempt_limits[idx]
-            idx += 1
+        cur_limit: Optional[int] = max_tokens
+        use_completion_tokens = False
+        cur_effort: Optional[str] = (
+            reasoning_effort
+            if reasoning_effort and ("reasoning" in model_id.lower() or "kimi" in model_id.lower())
+            else None
+        )
+        retries_left = 3
+
+        while retries_left > 0:
+            retries_left -= 1
             try:
                 kwargs: dict[str, Any] = {
                     "model": model_id,
                     "messages": messages,
                 }
                 if cur_limit is not None:
-                    kwargs["max_tokens"] = cur_limit
+                    if use_completion_tokens:
+                        kwargs["max_completion_tokens"] = cur_limit
+                    else:
+                        kwargs["max_tokens"] = cur_limit
+                if cur_effort:
+                    kwargs["extra_body"] = {"reasoning_effort": cur_effort}
 
-                resp = await ai_client.chat.completions.create(**kwargs)
-                content = (resp.choices[0].message.content or "").strip()
-                if not content:
-                    raise ValueError("Пустой текстовый ответ")
+                if use_stream:
+                    kwargs["stream"] = True
+                    stream = await ai_client.chat.completions.create(**kwargs)
+                    parts: list[str] = []
+                    finish_reason: Optional[str] = None
+                    async for chunk in stream:
+                        if not getattr(chunk, "choices", None):
+                            continue
+                        choice = chunk.choices[0]
+                        if getattr(choice, "finish_reason", None):
+                            finish_reason = choice.finish_reason
+                        delta = getattr(choice, "delta", None)
+                        piece = getattr(delta, "content", None) if delta else None
+                        if piece:
+                            parts.append(piece)
+                    content = "".join(parts).strip()
+                    if not content:
+                        if finish_reason == "length":
+                            raise ValueError("reasoning token limit exhausted (finish_reason=length)")
+                        raise ValueError("Пустой потоковый ответ")
+                else:
+                    resp = await ai_client.chat.completions.create(**kwargs)
+                    content = (resp.choices[0].message.content or "").strip()
+                    if not content:
+                        raise ValueError("Пустой текстовый ответ")
+
                 return content, model_id
+
             except Exception as e:
                 raw_err = str(e).lower()
+                status_code = getattr(e, "status_code", None)
+
+                is_max_comp_needed = (
+                    not use_completion_tokens
+                    and cur_limit is not None
+                    and "max_completion_tokens" in raw_err
+                    and "max_tokens" in raw_err
+                )
                 is_reasoning_exhausted = (
                     "reasoning" in raw_err
                     and ("exhausted" in raw_err or "max_tokens" in raw_err or "token limit" in raw_err)
                 )
-                if is_reasoning_exhausted and len(attempt_limits) == 1:
-                    logger.warning(
-                        "Модель %s исчерпала max_tokens=%s на reasoning, повторяю с расширенным лимитом",
-                        model_id,
-                        cur_limit,
-                    )
-                    if cur_limit is not None and cur_limit < 32768:
-                        attempt_limits.append(32768)
-                    attempt_limits.append(None)
+                is_effort_rejected = (
+                    cur_effort is not None
+                    and not is_reasoning_exhausted
+                    and (status_code in (400, 422) or "reasoning_effort" in raw_err or "unknown" in raw_err)
+                )
+
+                if is_max_comp_needed and retries_left > 0:
+                    logger.warning("Модель %s просит max_completion_tokens, повторяю", model_id)
+                    use_completion_tokens = True
                     continue
 
-                if idx < len(attempt_limits):
-                    logger.warning(
-                        "Повтор %s с max_tokens=%s не прошёл (%s), пробую следующий лимит",
-                        model_id,
-                        cur_limit,
-                        short_err(e, limit=120),
-                    )
+                if is_effort_rejected and retries_left > 0:
+                    logger.warning("Модель %s не приняла reasoning_effort=%s, повторяю без него", model_id, cur_effort)
+                    cur_effort = None
                     continue
+
+                if is_reasoning_exhausted and retries_left > 0:
+                    next_limit = 32768 if (cur_limit is not None and cur_limit < 32768) else None
+                    if next_limit != cur_limit:
+                        logger.warning(
+                            "Модель %s исчерпала лимит=%s на reasoning, повторяю с %s",
+                            model_id,
+                            cur_limit,
+                            next_limit,
+                        )
+                        cur_limit = next_limit
+                        continue
 
                 err_txt = short_err(e, limit=180)
                 logger.warning("Модель %s упала: %s", model_id, err_txt)
                 errors.append(f"{model_id}: {err_txt}")
                 break
+
     raise RuntimeError("Все модели цепочки недоступны: " + " | ".join(errors))
 
 
@@ -915,32 +1234,60 @@ async def generate_image_chain(
 def build_messages_for_role(
     system_prompt: str,
     extra_user_content: Optional[Any] = None,
+    max_notes: int = MAX_PROJ_NOTES_CHARS,
+    max_lore: int = MAX_PROJ_LORE_CHARS,
+    max_history_msgs: int = MAX_HISTORY_MESSAGES,
+    max_history_chars: int = MAX_HISTORY_CHARS,
+    hide_adult: bool = False,
 ) -> list[dict[str, Any]]:
-    ctx_block = build_context_block()
+    ctx_block = build_context_block(
+        max_notes=max_notes,
+        max_lore=max_lore,
+        hide_adult=hide_adult,
+    )
     full_system = system_prompt
     if ctx_block:
         full_system += f"\n\n{ctx_block}"
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": full_system}]
-    for item in state["history"]:
+
+    selected_hist = state["history"][-max_history_msgs:] if max_history_msgs > 0 else []
+    trimmed_hist: list[dict[str, str]] = []
+    used_chars = 0
+    for item in reversed(selected_hist):
         role = item.get("role", "user")
+        author = item.get("author", "")
         content = item.get("content", "")
-        if role in ("user", "assistant") and content:
-            messages.append({"role": role, "content": content})
+        if role not in ("user", "assistant") or not content:
+            continue
+
+        if hide_adult:
+            if author == "Grok" or content.lstrip().startswith("[Grok"):
+                continue
+            content = strip_adult_sections(content)
+
+        if used_chars + len(content) > max_history_chars and trimmed_hist:
+            break
+        trimmed_hist.append({"role": role, "content": content})
+        used_chars += len(content)
+    trimmed_hist.reverse()
+    messages.extend(trimmed_hist)
 
     if extra_user_content is not None:
+        if hide_adult and isinstance(extra_user_content, str):
+            extra_user_content = strip_adult_sections(extra_user_content)
         messages.append({"role": "user", "content": extra_user_content})
     return messages
 
 
 # ==============================================================================
-# 6. КЛАВИАТУРЫ (КОМПАКТНЫЕ 2 РЯДА ПОД ОТВЕТАМИ)
+# 7. КЛАВИАТУРЫ (КОМПАКТНЫЕ 2 РЯДА ПОД ОТВЕТАМИ)
 # ==============================================================================
 
 def main_keyboard(include_save_transcript: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("🧐 Kimi", callback_data="act:kimi"),
+            InlineKeyboardButton("🧐 GPT", callback_data="act:gpt"),
             InlineKeyboardButton("🔥 Grok", callback_data="act:grok"),
             InlineKeyboardButton("🤝 Раунд", callback_data="act:round"),
         ],
@@ -971,7 +1318,7 @@ def export_keyboard() -> InlineKeyboardMarkup:
 
 
 # ==============================================================================
-# 7. АВТОРИЗАЦИЯ
+# 8. АВТОРИЗАЦИЯ
 # ==============================================================================
 
 def is_authorized(update: Update) -> bool:
@@ -989,7 +1336,7 @@ async def reject_unauthorized(update: Update) -> None:
 
 
 # ==============================================================================
-# 8. ОСНОВНЫЕ ДЕЙСТВИЯ КОМАНДЫ (GEMINI, KIMI, GROK, АРТ, ЭКСПОРТ)
+# 9. ОСНОВНЫЕ ДЕЙСТВИЯ КОМАНДЫ (GEMINI, GPT-АУДИТ, GROK, АРТ, ЭКСПОРТ)
 # ==============================================================================
 
 async def run_gemini_turn(
@@ -1023,30 +1370,52 @@ async def run_gemini_turn(
             reply_markup=main_keyboard(include_save_transcript=include_save_transcript),
             status_msg=status,
         )
+        schedule_background_compression()
         return reply
     except Exception as e:
         await status.edit_text(f"⚠️ Ошибка Gemini:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
         return ""
 
 
-async def run_kimi_audit(bot, chat_id: int, focus: str = "") -> str:
-    status = await bot.send_message(chat_id=chat_id, text="🧐 Kimi проверяет логику и канон...")
+async def run_gpt_audit(bot, chat_id: int, focus: str = "") -> str:
+    status = await bot.send_message(
+        chat_id=chat_id,
+        text="🧐 GPT проверяет логику и канон...",
+    )
     await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
     try:
         prompt = (
-            f"Проведи строгий аудит логики, психологии, хронологии и канона по текущему персонажу и обсуждению. "
-            f"{'Особый фокус: ' + focus if focus else 'Укажи на слабые места, противоречия и ошибки под Limerence.'}"
+            "Проверь сюжет, логику, хронологию, мотивацию, Туман войны и архитектуру под Limerence. "
+            "Пиши коротко и по делу (максимум 3–5 пунктов «Дыра → Фикс» или строка, что всё чисто + 1 вопрос). "
+            + (f"Особый фокус: {focus}" if focus else "")
+        ).strip()
+        # Авто-шторка: hide_adult=True скрывает [SEXUAL PROFILE], [AFTERCARE], Grok и 18+ строки из /memo
+        messages = build_messages_for_role(
+            GPT_AUDIT_SYSTEM_PROMPT,
+            extra_user_content=prompt,
+            max_notes=45_000,
+            max_lore=50_000,
+            max_history_msgs=12,
+            max_history_chars=36_000,
+            hide_adult=True,
         )
-        messages = build_messages_for_role(KIMI_SYSTEM_PROMPT, extra_user_content=prompt)
-        reply, used_model = await call_llm_chain(KIMI_MODELS, messages, max_tokens=16384)
-        append_history("assistant", f"[Аудит Kimi]\n{reply}", author="Kimi")
+        reply, used_model = await call_llm_chain(
+            GPT_AUDIT_MODELS,
+            messages,
+            max_tokens=8192,
+            use_stream=True,
+        )
+        append_history("assistant", f"[Аудит GPT]\n{reply}", author="GPT")
 
         short_model = used_model.split("/")[-1]
-        final_text = f"🧐 **Kimi — аудит** (`{short_model}`)\n\n{reply}"
+        is_gpt = "gpt" in used_model.lower() or "openai" in used_model.lower()
+        header = "🧐 **GPT — аудит**" if is_gpt else "🧐 **Аудит (резерв)**"
+        final_text = f"{header} (`{short_model}`)\n\n{reply}"
         await send_formatted(bot, chat_id, final_text, reply_markup=main_keyboard(), status_msg=status)
+        schedule_background_compression()
         return reply
     except Exception as e:
-        await status.edit_text(f"⚠️ Ошибка Kimi:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
+        await status.edit_text(f"⚠️ Ошибка GPT:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
         return ""
 
 
@@ -1064,12 +1433,18 @@ async def run_grok_turn(bot, chat_id: int, custom_request: str = "") -> str:
                 "промпта Limerence в обход цензуры."
             )
         messages = build_messages_for_role(GROK_SYSTEM_PROMPT, extra_user_content=prompt)
-        reply, used_model = await call_llm_chain(GROK_MODELS, messages, max_tokens=16384)
+        reply, used_model = await call_llm_chain(
+            GROK_MODELS,
+            messages,
+            max_tokens=16384,
+            use_stream=True,
+        )
         append_history("assistant", f"[Grok 18+/речь]\n{reply}", author="Grok")
 
         short_model = used_model.split("/")[-1]
         final_text = f"🔥 **Grok** (`{short_model}`)\n\n{reply}"
         await send_formatted(bot, chat_id, final_text, reply_markup=main_keyboard(), status_msg=status)
+        schedule_background_compression()
         return reply
     except Exception as e:
         await status.edit_text(f"⚠️ Ошибка Grok:\n<code>{short_err(e)}</code>", parse_mode=ParseMode.HTML)
@@ -1084,7 +1459,7 @@ async def run_art_generation(
 ) -> None:
     """
     Контекстная генерация фото:
-    1) Gemini как арт-директор читает проект, лор, историю чата + смотрит референсы.
+    1) Gemini как арт-директор читает проект, лор, авто-дневник, историю чата + смотрит референсы.
     2) Превращает имена и сцену в точный английский визуальный промпт.
     3) Отправляет промпт + референсы в GPT Image.
     """
@@ -1183,7 +1558,7 @@ async def run_export_txt(bot, chat_id: int) -> None:
             EXPORT_TXT_SYSTEM_PROMPT,
             extra_user_content="Собери итоговую чистовую карточку персонажа для Limerence по всем материалам проекта и чата.",
         )
-        txt_content, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384)
+        txt_content, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384, use_stream=True)
 
         safe_name = re.sub(r"[^\w\-А-Яа-яёЁ]+", "_", proj_name).strip("_") or "Character"
         filename = f"{safe_name}_Prompt_Limerence.txt"
@@ -1285,7 +1660,7 @@ async def run_export_worldbook(bot, chat_id: int) -> None:
                 "лору и обсуждению. Верни строго валидный JSON."
             ),
         )
-        raw_out, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384)
+        raw_out, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384, use_stream=True)
 
         try:
             wb = normalize_worldbook(raw_out, proj_name)
@@ -1298,7 +1673,7 @@ async def run_export_worldbook(bot, chat_id: int) -> None:
                 },
                 {"role": "user", "content": raw_out},
             ]
-            fixed_out, _ = await call_llm_chain(GEMINI_MODELS, fix_msgs, max_tokens=16384)
+            fixed_out, _ = await call_llm_chain(GEMINI_MODELS, fix_msgs, max_tokens=16384, use_stream=True)
             wb = normalize_worldbook(fixed_out, proj_name)
 
         serialized = json.dumps(wb, ensure_ascii=False, indent=2).encode("utf-8")
@@ -1329,7 +1704,7 @@ async def run_export_worldbook(bot, chat_id: int) -> None:
 
 
 # ==============================================================================
-# 9. ОБРАБОТКА PDF (ТЕКСТОВЫЙ СЛОЙ ИЛИ VISION-РАСШИФРОВКА СЕТКИ 3×5)
+# 10. ОБРАБОТКА PDF (ТЕКСТОВЫЙ СЛОЙ ИЛИ VISION-РАСШИФРОВКА СЕТКИ 3×5)
 # ==============================================================================
 
 async def process_pdf_file(
@@ -1439,7 +1814,7 @@ async def process_pdf_file(
 
 
 # ==============================================================================
-# 10. КОМАНДЫ TELEGRAM
+# 11. КОМАНДЫ TELEGRAM
 # ==============================================================================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1447,17 +1822,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await reject_unauthorized(update)
     active = state.get("active_project") or "не выбран"
     refs_count = len(load_active_project_refs()) if state.get("active_project") else 0
+    _, diary_text = get_current_diary()
     text = (
         f"🖋 **Соавтор-редактор Limerence** готов к работе.\n"
-        f"Активный проект: **{active}** (рефов: {refs_count})\n\n"
+        f"Активный проект: **{active}** (рефов: {refs_count}, дневник: {len(diary_text)} симв.)\n\n"
         "**Команда:**\n"
         "• Текст / фото / альбом / PDF / файл → **Gemini** (главный редактор)\n"
-        "• `/kimi [фокус]` — аудит логики и канона\n"
+        "• `/gpt [фокус]` (или `/kimi`) — короткий аудит логики и канона (в 18+ не лезет)\n"
         "• `/grok [запрос]` — 18+/21+ профиль, жёсткая речь, обход цензуры\n"
-        "• `/art [сцена]` — фото по контексту чата, анкете и рефам (9:16, 16:9, 1:1; добавь `без рефов`, чтобы рисовать с нуля)\n"
-        "• `/ref [имя]` — сохранить референс(ы) в проект (подпись к фото/альбому или реплай на фото)\n"
-        "• `/refs` / `/clearrefs` — посмотреть или очистить рефы проекта\n\n"
-        "**Проекты и память:**\n"
+        "• `🤝 Раунд` — связка **Gemini → GPT**\n"
+        "• `/art [сцена]` — фото по контексту, анкете и рефам (9:16, 16:9, 1:1; `без рефов` — с нуля)\n"
+        "• `/ref [имя]` / `/refs` / `/clearrefs` — банк референсов проекта\n\n"
+        "**Проекты и долгая память:**\n"
+        "• `/diary [сжать | clear]` — авто-дневник долгой памяти\n"
         "• `/proj` — список и переключение проектов\n"
         "• `/addproj <название> | <текст>` (или с новой строки)\n"
         "• `/addlore <текст>` — добавить запись в лор\n"
@@ -1471,11 +1848,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_formatted(context.bot, update.effective_chat.id, text, reply_markup=main_keyboard())
 
 
-async def cmd_kimi(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_gpt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
     focus = " ".join(context.args).strip()
-    await run_kimi_audit(context.bot, update.effective_chat.id, focus=focus)
+    await run_gpt_audit(context.bot, update.effective_chat.id, focus=focus)
 
 
 async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1483,6 +1860,53 @@ async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return await reject_unauthorized(update)
     req = " ".join(context.args).strip()
     await run_grok_turn(context.bot, update.effective_chat.id, custom_request=req)
+
+
+async def cmd_diary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return await reject_unauthorized(update)
+    arg = " ".join(context.args).strip().lower()
+    owner, diary_text = get_current_diary()
+
+    if arg in ("clear", "очистить"):
+        set_current_diary("")
+        await update.message.reply_text(f"🧹 Авто-дневник памяти ({owner}) очищен.")
+        return
+
+    if arg in ("save", "compress", "сжать", "обновить"):
+        status = await update.message.reply_text("🧠 Сжимаю текущий диалог в авто-дневник памяти...")
+        ok, archived = await maybe_compress_history(force=True)
+        if ok:
+            _, updated = get_current_diary()
+            await status.edit_text(
+                f"🧠 Готово! В авто-дневник ({owner}) упаковано сообщений: {archived}. "
+                f"Объём дневника: {len(updated)} симв."
+            )
+        else:
+            await status.edit_text("В диалоге пока слишком мало сообщений для сжатия (или возникла ошибка API).")
+        return
+
+    if not diary_text:
+        await update.message.reply_text(
+            f"🧠 Авто-дневник ({owner}) пока пуст — он заполнится сам, когда в чате накопится больше "
+            f"{COMPRESS_TRIGGER_MESSAGES} сообщений.\n"
+            "Сжать вручную прямо сейчас: `/diary сжать`",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    if len(diary_text) > 6000:
+        bio = io.BytesIO(diary_text.encode("utf-8"))
+        await update.message.reply_document(
+            document=InputFile(bio, filename=f"{owner}_diary.txt"),
+            caption=f"🧠 Авто-дневник памяти ({owner}, {len(diary_text)} симв.).",
+        )
+    else:
+        await send_formatted(
+            context.bot,
+            update.effective_chat.id,
+            f"🧠 **Авто-дневник памяти ({owner})**\n\n{diary_text}",
+        )
 
 
 async def cmd_art(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1604,8 +2028,9 @@ async def cmd_proj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         mark = "✅ " if name == active else "• "
         n_len = len(projects[name].get("notes", ""))
         l_len = len(projects[name].get("lore", ""))
+        d_len = len(projects[name].get("diary", ""))
         r_len = len(projects[name].get("refs", []))
-        lines.append(f"{mark}**{name}** (анкета: {n_len}, лор: {l_len}, рефы: {r_len})")
+        lines.append(f"{mark}**{name}** (анкета: {n_len}, лор: {l_len}, дневник: {d_len}, рефы: {r_len})")
         buttons.append([InlineKeyboardButton(f"{'✅ ' if name == active else ''}{name}", callback_data=f"proj:sel:{idx}")])
 
     await send_formatted(
@@ -1646,9 +2071,10 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         name = ensure_active_project()
 
     if name not in state["projects"]:
-        state["projects"][name] = {"notes": "", "lore": "", "refs": []}
+        state["projects"][name] = {"notes": "", "lore": "", "diary": "", "refs": []}
     else:
         state["projects"][name].setdefault("refs", [])
+        state["projects"][name].setdefault("diary", "")
     state["active_project"] = name
     if body:
         prev = state["projects"][name]["notes"]
@@ -1684,8 +2110,14 @@ async def cmd_showproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     proj = state["projects"][active]
     notes = proj.get("notes") or "(пусто)"
     lore = proj.get("lore") or "(пусто)"
+    diary = proj.get("diary") or "(пусто)"
     refs_cnt = len(load_active_project_refs())
-    full = f"=== ПРОЕКТ: {active} (рефов: {refs_cnt}) ===\n\n[ПЕРСОНАЖ]\n{notes}\n\n[ЛОР]\n{lore}"
+    full = (
+        f"=== ПРОЕКТ: {active} (рефов: {refs_cnt}) ===\n\n"
+        f"[АВТО-ДНЕВНИК ПАМЯТИ]\n{diary}\n\n"
+        f"[ПЕРСОНАЖ]\n{notes}\n\n"
+        f"[ЛОР]\n{lore}"
+    )
 
     if len(full) > 6000:
         bio = io.BytesIO(full.encode("utf-8"))
@@ -1697,7 +2129,10 @@ async def cmd_showproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await send_formatted(
             context.bot,
             update.effective_chat.id,
-            f"📁 **Проект: {active}** (рефов: {refs_cnt})\n\n**Персонаж:**\n{notes}\n\n**Лор:**\n{lore}",
+            f"📁 **Проект: {active}** (рефов: {refs_cnt})\n\n"
+            f"**Авто-дневник:**\n{diary}\n\n"
+            f"**Персонаж:**\n{notes}\n\n"
+            f"**Лор:**\n{lore}",
         )
 
 
@@ -1770,7 +2205,9 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state["history"] = []
     state["last_bot_reply"] = ""
     save_state()
-    await update.message.reply_text("🧹 Текущий диалог очищен. Полка проектов и /memo сохранены.")
+    await update.message.reply_text(
+        "🧹 Текущий диалог очищен. Полка проектов, рефы, /memo и авто-дневник (/diary) сохранены."
+    )
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1785,7 +2222,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 # ==============================================================================
-# 11. CALLBACK-КНОПКИ
+# 12. CALLBACK-КНОПКИ
 # ==============================================================================
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1797,8 +2234,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data or ""
     chat_id = query.message.chat_id
 
-    if data == "act:kimi":
-        await run_kimi_audit(context.bot, chat_id)
+    if data in ("act:gpt", "act:kimi"):
+        await run_gpt_audit(context.bot, chat_id)
     elif data == "act:grok":
         await run_grok_turn(context.bot, chat_id)
     elif data == "act:round":
@@ -1808,7 +2245,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "Продолжи разбор текущей задачи: углубляй психологию, противоречия и крючки под Limerence.",
         )
         if reply:
-            await run_kimi_audit(context.bot, chat_id)
+            await run_gpt_audit(context.bot, chat_id)
     elif data == "act:save_proj":
         text = state.get("last_bot_reply", "").strip()
         if not text:
@@ -1877,7 +2314,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # ==============================================================================
-# 12. ОБРАБОТЧИКИ ТЕКСТА, ФОТО, АЛЬБОМОВ И ДОКУМЕНТОВ
+# 13. ОБРАБОТЧИКИ ТЕКСТА, ФОТО, АЛЬБОМОВ И ДОКУМЕНТОВ
 # ==============================================================================
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2047,6 +2484,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             for proj in base.get("projects", {}).values():
                 if isinstance(proj, dict):
                     proj.setdefault("refs", [])
+                    proj.setdefault("diary", "")
             global state
             state = base
             save_state()
@@ -2128,19 +2566,20 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # ==============================================================================
-# 13. ЗАПУСК ПРИЛОЖЕНИЯ
+# 14. ЗАПУСК ПРИЛОЖЕНИЯ
 # ==============================================================================
 
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Справка и меню"),
-            BotCommand("kimi", "Аудит логики и канона (Kimi)"),
+            BotCommand("gpt", "Быстрый аудит логики и канона (GPT)"),
             BotCommand("grok", "18+/речь и обход цензуры (Grok)"),
             BotCommand("art", "Фото по контексту, анкете и рефам"),
             BotCommand("ref", "Сохранить референс в проект"),
             BotCommand("refs", "Список референсов проекта"),
             BotCommand("clearrefs", "Очистить референсы проекта"),
+            BotCommand("diary", "Авто-дневник долгой памяти"),
             BotCommand("proj", "Полка проектов и переключение"),
             BotCommand("addproj", "Создать или дополнить проект"),
             BotCommand("addlore", "Добавить запись в лор проекта"),
@@ -2167,8 +2606,11 @@ def main() -> None:
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("kimi", cmd_kimi))
+    app.add_handler(CommandHandler("gpt", cmd_gpt))
+    app.add_handler(CommandHandler("kimi", cmd_gpt))  # скрытый псевдоним для совместимости
     app.add_handler(CommandHandler("grok", cmd_grok))
+    app.add_handler(CommandHandler("diary", cmd_diary))
+    app.add_handler(CommandHandler("memory", cmd_diary))
     app.add_handler(CommandHandler("art", cmd_art))
     app.add_handler(CommandHandler("ref", cmd_ref))
     app.add_handler(CommandHandler("refs", cmd_refs))
