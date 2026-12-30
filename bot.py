@@ -87,6 +87,7 @@ IMAGE_MODELS = [
 
 MAX_TG_FILE_SIZE = 20 * 1024 * 1024  # 20 МБ — лимит Telegram Bot API на скачивание
 MAX_FILE_CHARS = 60_000
+MAX_DIRECT_IMPORT_CHARS = 250_000
 MAX_PROJ_NOTES_CHARS = 90_000
 MAX_PROJ_LORE_CHARS = 100_000
 MAX_DIARY_CHARS = 18_000
@@ -1834,8 +1835,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "**Проекты и долгая память:**\n"
         "• `/diary [сжать | clear]` — авто-дневник долгой памяти\n"
         "• `/proj` — список и переключение проектов\n"
-        "• `/addproj <название> | <текст>` (или с новой строки)\n"
-        "• `/addlore <текст>` — добавить запись в лор\n"
+        "• `/addproj <название> | <текст>` — или подпись к `.txt`/`.json` (добавь `заменить` для перезаписи)\n"
+        "• `/addlore <текст>` — или подпись к `.txt`/`.json` (добавь `заменить` для перезаписи)\n"
         "• `/showproj` / `/delproj <название>`\n"
         "• `/memo [текст | clear]` — общие правила\n"
         "• `/undo [N]` / `/new` / `/backup`\n\n"
@@ -1849,21 +1850,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_gpt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    focus = " ".join(context.args).strip()
+    focus = " ".join(context.args or []).strip()
     await run_gpt_audit(context.bot, update.effective_chat.id, focus=focus)
 
 
 async def cmd_grok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    req = " ".join(context.args).strip()
+    req = " ".join(context.args or []).strip()
     await run_grok_turn(context.bot, update.effective_chat.id, custom_request=req)
 
 
 async def cmd_diary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    arg = " ".join(context.args).strip().lower()
+    arg = " ".join(context.args or []).strip().lower()
     owner, diary_text = get_current_diary()
 
     if arg in ("clear", "очистить"):
@@ -1910,7 +1911,7 @@ async def cmd_diary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_art(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    prompt = " ".join(context.args).strip()
+    prompt = " ".join(context.args or []).strip()
     ref_items: Optional[list[tuple[bytes, str]]] = None
 
     msg = update.message
@@ -1933,7 +1934,7 @@ async def cmd_art(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_ref(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    label = " ".join(context.args).strip()
+    label = " ".join(context.args or []).strip()
     msg = update.message
     raw: Optional[bytes] = None
 
@@ -2044,7 +2045,7 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return await reject_unauthorized(update)
 
     full_text = update.message.text or ""
-    raw = re.sub(r"^/addproj(?:@\S+)?[ \t]*\n?", "", full_text, count=1).strip()
+    raw = re.sub(r"^/addproj(?:@\S+)?[ \t]*\n?", "", full_text, count=1, flags=re.IGNORECASE).strip()
     if not raw:
         await update.message.reply_text(
             "Использование:\n"
@@ -2052,7 +2053,7 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "• или с переносом строки:\n"
             "`/addproj Название`\n`заметки...`\n"
             "• `/addproj Название` — создать/переключить проект\n"
-            "• или нажми кнопку `📌 Проект` под ответом.",
+            "• или отправь `.txt`/`.json` файл с подписью `/addproj` (или `/addproj заменить`), чтобы залить его дословно.",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
@@ -2084,10 +2085,11 @@ async def cmd_addproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_addlore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    body = re.sub(r"^/addlore(?:@\S+)?[ \t]*\n?", "", update.message.text or "", count=1).strip()
+    body = re.sub(r"^/addlore(?:@\S+)?[ \t]*\n?", "", update.message.text or "", count=1, flags=re.IGNORECASE).strip()
     if not body:
         await update.message.reply_text(
-            "Напиши текст после команды: `/addlore <описание NPC/локации/тайны>`",
+            "Напиши текст после команды: `/addlore <описание NPC/локации/тайны>`\n"
+            "Или отправь `.txt`/`.json` файл с подписью `/addlore` (или `/addlore заменить`), чтобы записать его дословно.",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
@@ -2137,7 +2139,7 @@ async def cmd_showproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def cmd_delproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    name = update.message.text.partition(" ")[2].strip()
+    name = re.sub(r"^/delproj(?:@\S+)?[ \t]*\n?", "", update.message.text or "", count=1, flags=re.IGNORECASE).strip()
     if not name or name not in state["projects"]:
         await update.message.reply_text(
             "Укажи точное название проекта: `/delproj Название` (список в /proj).",
@@ -2159,7 +2161,7 @@ async def cmd_delproj(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_memo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
-    arg = update.message.text.partition(" ")[2].strip()
+    arg = re.sub(r"^/memo(?:@\S+)?[ \t]*\n?", "", update.message.text or "", count=1, flags=re.IGNORECASE).strip()
     if not arg:
         if not state["memo"]:
             await update.message.reply_text(
@@ -2184,8 +2186,9 @@ async def cmd_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return await reject_unauthorized(update)
     n = 1
-    if context.args and context.args[0].isdigit():
-        n = max(1, int(context.args[0]))
+    args = context.args or []
+    if args and args[0].isdigit():
+        n = max(1, int(args[0]))
     remove_count = min(len(state["history"]), n * 2)
     if remove_count == 0:
         await update.message.reply_text("История диалога уже пуста.")
@@ -2321,6 +2324,41 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = (update.message.text or "").strip()
     if not text:
         return
+
+    # Страховка: если команда со слешем случайно вставлена в Telegram как блок кода
+    if text.startswith("/"):
+        parts = text.split(None, 1)
+        cmd_token = parts[0].split("@", 1)[0].lower()
+        rest_args = parts[1].split() if len(parts) > 1 else []
+        fallback_commands = {
+            "/start": cmd_start,
+            "/gpt": cmd_gpt,
+            "/kimi": cmd_gpt,
+            "/grok": cmd_grok,
+            "/diary": cmd_diary,
+            "/memory": cmd_diary,
+            "/art": cmd_art,
+            "/ref": cmd_ref,
+            "/refs": cmd_refs,
+            "/clearrefs": cmd_clearrefs,
+            "/proj": cmd_proj,
+            "/addproj": cmd_addproj,
+            "/addlore": cmd_addlore,
+            "/showproj": cmd_showproj,
+            "/delproj": cmd_delproj,
+            "/memo": cmd_memo,
+            "/export_txt": cmd_export_txt,
+            "/export_json": cmd_export_json,
+            "/undo": cmd_undo,
+            "/new": cmd_new,
+            "/backup": cmd_backup,
+        }
+        handler_fn = fallback_commands.get(cmd_token)
+        if handler_fn is not None:
+            context.args = rest_args
+            await handler_fn(update, context)
+            return
+
     await run_gemini_turn(context.bot, update.effective_chat.id, text)
 
 
@@ -2533,7 +2571,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    # 4. Текстовые форматы (.txt, .md, .json, .csv, .srt) до 60 000 символов
+    # 4. Текстовые форматы (.txt, .md, .json, .csv, .srt)
     if ext in {".txt", ".md", ".json", ".csv", ".srt"}:
         text = None
         for enc in ("utf-8-sig", "utf-8", "cp1251"):
@@ -2545,6 +2583,80 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if text is None:
             text = raw_bytes.decode("utf-8", errors="replace")
 
+        low_cap = caption.lower()
+
+        # 4a. Прямая дословная загрузка файла в анкету проекта (/addproj [Имя] [| заменить])
+        if low_cap.startswith("/addproj"):
+            file_text = text.strip()[:MAX_DIRECT_IMPORT_CHARS]
+            if not file_text:
+                await msg.reply_text("⚠️ Файл пустой — нечего сохранять.")
+                return
+
+            arg = re.sub(r"^/addproj(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip()
+            replace_mode = False
+            if "|" in arg:
+                left, right = [x.strip() for x in arg.split("|", 1)]
+                if right.lower() in ("replace", "заменить", "перезаписать"):
+                    replace_mode = True
+                    arg = left
+            elif arg.lower() in ("replace", "заменить", "перезаписать"):
+                replace_mode = True
+                arg = ""
+
+            if arg:
+                proj_name = arg
+                if proj_name not in state["projects"]:
+                    state["projects"][proj_name] = {"notes": "", "lore": "", "diary": "", "refs": []}
+                else:
+                    state["projects"][proj_name].setdefault("refs", [])
+                    state["projects"][proj_name].setdefault("diary", "")
+                state["active_project"] = proj_name
+            else:
+                proj_name = ensure_active_project()
+
+            prev = state["projects"][proj_name]["notes"].strip()
+            if replace_mode or not prev:
+                state["projects"][proj_name]["notes"] = file_text
+            else:
+                state["projects"][proj_name]["notes"] = f"{prev}\n\n=== ФАЙЛ: {filename} ===\n{file_text}"
+            save_state()
+
+            total_len = len(state["projects"][proj_name]["notes"])
+            action_lbl = "перезаписана файлом" if replace_mode else "дополнена файлом"
+            await msg.reply_text(
+                f"📌 Анкета проекта «{proj_name}» {action_lbl} «{filename}» дословно "
+                f"(+{len(file_text)} симв., всего в проекте: {total_len} симв.)."
+            )
+            return
+
+        # 4b. Прямая дословная загрузка файла в лор проекта (/addlore [заменить | пометка])
+        if low_cap.startswith("/addlore"):
+            file_text = text.strip()[:MAX_DIRECT_IMPORT_CHARS]
+            if not file_text:
+                await msg.reply_text("⚠️ Файл пустой — нечего сохранять.")
+                return
+
+            arg = re.sub(r"^/addlore(?:@\S+)?", "", caption, count=1, flags=re.IGNORECASE).strip()
+            replace_mode = arg.lower() in ("replace", "заменить", "перезаписать")
+            proj_name = ensure_active_project()
+
+            prev = state["projects"][proj_name]["lore"].strip()
+            if replace_mode or not prev:
+                state["projects"][proj_name]["lore"] = file_text
+            else:
+                header = f"=== ФАЙЛ: {filename}" + (f" ({arg})" if arg else "") + " ==="
+                state["projects"][proj_name]["lore"] = f"{prev}\n\n{header}\n{file_text}"
+            save_state()
+
+            total_len = len(state["projects"][proj_name]["lore"])
+            action_lbl = "перезаписан файлом" if replace_mode else "дополнен файлом"
+            await msg.reply_text(
+                f"📚 Лор проекта «{proj_name}» {action_lbl} «{filename}» дословно "
+                f"(+{len(file_text)} симв., всего в лоре: {total_len} симв.)."
+            )
+            return
+
+        # 4c. Обычная отправка текстового файла — на разбор Gemini (до 60 000 симв.)
         truncated = ""
         if len(text) > MAX_FILE_CHARS:
             truncated = f"\n[Обрезано по лимиту {MAX_FILE_CHARS} симв. из {len(text)}]"
@@ -2579,8 +2691,8 @@ async def post_init(app: Application) -> None:
             BotCommand("clearrefs", "Очистить референсы проекта"),
             BotCommand("diary", "Авто-дневник долгой памяти"),
             BotCommand("proj", "Полка проектов и переключение"),
-            BotCommand("addproj", "Создать или дополнить проект"),
-            BotCommand("addlore", "Добавить запись в лор проекта"),
+            BotCommand("addproj", "Создать/дополнить проект (или подпись к файлу)"),
+            BotCommand("addlore", "Добавить в лор (или подпись к файлу)"),
             BotCommand("showproj", "Показать активный проект"),
             BotCommand("delproj", "Удалить проект"),
             BotCommand("memo", "Общие правила автора"),
