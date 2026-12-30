@@ -347,7 +347,6 @@ def save_project_refs(images: list[bytes], label: str = "") -> tuple[str, int]:
             item_label = f"{label.strip()} ({idx})"
         refs.append({"file": str(fpath), "label": item_label})
 
-    # Храним максимум MAX_PROJECT_REFS последних рефов, старые удаляем с диска
     while len(refs) > MAX_PROJECT_REFS:
         old = refs.pop(0)
         try:
@@ -730,31 +729,65 @@ def render_pdf_pages_sync(
 
 
 # ==============================================================================
-# 5. ВЫЗОВ МОДЕЛЕЙ С ЦЕПОЧКАМИ FALLBACK
+# 5. ВЫЗОВ МОДЕЛЕЙ С ЦЕПОЧКАМИ FALLBACK И СТРАХОВКОЙ REASONING
 # ==============================================================================
 
 async def call_llm_chain(
     models: list[str],
     messages: list[dict[str, Any]],
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
 ) -> tuple[str, str]:
-    """Пробует модели по цепочке, возвращает (текст, имя_сработавшей_модели)."""
+    """Пробует модели по цепочке; если reasoning исчерпал max_tokens, автоматически расширяет лимит."""
     errors: list[str] = []
     for model_id in models:
-        try:
-            resp = await ai_client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                max_tokens=max_tokens,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            if not content:
-                raise ValueError("Пустой текстовый ответ")
-            return content, model_id
-        except Exception as e:
-            err_txt = short_err(e, limit=180)
-            logger.warning("Модель %s упала: %s", model_id, err_txt)
-            errors.append(f"{model_id}: {err_txt}")
+        attempt_limits: list[Optional[int]] = [max_tokens]
+        idx = 0
+        while idx < len(attempt_limits):
+            cur_limit = attempt_limits[idx]
+            idx += 1
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": model_id,
+                    "messages": messages,
+                }
+                if cur_limit is not None:
+                    kwargs["max_tokens"] = cur_limit
+
+                resp = await ai_client.chat.completions.create(**kwargs)
+                content = (resp.choices[0].message.content or "").strip()
+                if not content:
+                    raise ValueError("Пустой текстовый ответ")
+                return content, model_id
+            except Exception as e:
+                raw_err = str(e).lower()
+                is_reasoning_exhausted = (
+                    "reasoning" in raw_err
+                    and ("exhausted" in raw_err or "max_tokens" in raw_err or "token limit" in raw_err)
+                )
+                if is_reasoning_exhausted and len(attempt_limits) == 1:
+                    logger.warning(
+                        "Модель %s исчерпала max_tokens=%s на reasoning, повторяю с расширенным лимитом",
+                        model_id,
+                        cur_limit,
+                    )
+                    if cur_limit is not None and cur_limit < 32768:
+                        attempt_limits.append(32768)
+                    attempt_limits.append(None)
+                    continue
+
+                if idx < len(attempt_limits):
+                    logger.warning(
+                        "Повтор %s с max_tokens=%s не прошёл (%s), пробую следующий лимит",
+                        model_id,
+                        cur_limit,
+                        short_err(e, limit=120),
+                    )
+                    continue
+
+                err_txt = short_err(e, limit=180)
+                logger.warning("Модель %s упала: %s", model_id, err_txt)
+                errors.append(f"{model_id}: {err_txt}")
+                break
     raise RuntimeError("Все модели цепочки недоступны: " + " | ".join(errors))
 
 
@@ -810,7 +843,6 @@ async def generate_image_chain(
 
                     resp = await _try_sizes(_edit_one)
                 else:
-                    # Сначала пробуем передать все референсы списком
                     try:
                         async def _edit_multi(sz: Optional[str]):
                             img_list = [
@@ -976,7 +1008,7 @@ async def run_gemini_turn(
             append_history("user", user_text_for_history)
             messages = build_messages_for_role(GEMINI_SYSTEM_PROMPT)
 
-        reply, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=4096)
+        reply, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=8192)
 
         if vision_content is not None:
             append_history("user", user_text_for_history)
@@ -1006,7 +1038,7 @@ async def run_kimi_audit(bot, chat_id: int, focus: str = "") -> str:
             f"{'Особый фокус: ' + focus if focus else 'Укажи на слабые места, противоречия и ошибки под Limerence.'}"
         )
         messages = build_messages_for_role(KIMI_SYSTEM_PROMPT, extra_user_content=prompt)
-        reply, used_model = await call_llm_chain(KIMI_MODELS, messages, max_tokens=4096)
+        reply, used_model = await call_llm_chain(KIMI_MODELS, messages, max_tokens=16384)
         append_history("assistant", f"[Аудит Kimi]\n{reply}", author="Kimi")
 
         short_model = used_model.split("/")[-1]
@@ -1032,7 +1064,7 @@ async def run_grok_turn(bot, chat_id: int, custom_request: str = "") -> str:
                 "промпта Limerence в обход цензуры."
             )
         messages = build_messages_for_role(GROK_SYSTEM_PROMPT, extra_user_content=prompt)
-        reply, used_model = await call_llm_chain(GROK_MODELS, messages, max_tokens=4096)
+        reply, used_model = await call_llm_chain(GROK_MODELS, messages, max_tokens=16384)
         append_history("assistant", f"[Grok 18+/речь]\n{reply}", author="Grok")
 
         short_model = used_model.split("/")[-1]
@@ -1062,7 +1094,6 @@ async def run_art_generation(
     )
     await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     try:
-        # Проверяем, не попросил ли автор отключить сохранённые рефы
         clean_prompt = user_prompt.strip()
         disable_saved_refs = bool(re.search(r"\b(без\s+реф\w*|noref)\b", clean_prompt, flags=re.IGNORECASE))
         if disable_saved_refs:
@@ -1111,7 +1142,7 @@ async def run_art_generation(
             ART_DIRECTOR_SYSTEM_PROMPT,
             extra_user_content=director_content,
         )
-        final_prompt, _ = await call_llm_chain(GEMINI_MODELS, director_messages, max_tokens=800)
+        final_prompt, _ = await call_llm_chain(GEMINI_MODELS, director_messages, max_tokens=2048)
 
         ref_note = f" (с {len(active_refs)} реф.)" if active_refs else ""
         await status.edit_text(f"🎨 Генерирую кадр через GPT Image{ref_note}...")
@@ -1152,7 +1183,7 @@ async def run_export_txt(bot, chat_id: int) -> None:
             EXPORT_TXT_SYSTEM_PROMPT,
             extra_user_content="Собери итоговую чистовую карточку персонажа для Limerence по всем материалам проекта и чата.",
         )
-        txt_content, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=8192)
+        txt_content, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384)
 
         safe_name = re.sub(r"[^\w\-А-Яа-яёЁ]+", "_", proj_name).strip("_") or "Character"
         filename = f"{safe_name}_Prompt_Limerence.txt"
@@ -1254,7 +1285,7 @@ async def run_export_worldbook(bot, chat_id: int) -> None:
                 "лору и обсуждению. Верни строго валидный JSON."
             ),
         )
-        raw_out, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=8192)
+        raw_out, used_model = await call_llm_chain(GEMINI_MODELS, messages, max_tokens=16384)
 
         try:
             wb = normalize_worldbook(raw_out, proj_name)
@@ -1267,7 +1298,7 @@ async def run_export_worldbook(bot, chat_id: int) -> None:
                 },
                 {"role": "user", "content": raw_out},
             ]
-            fixed_out, _ = await call_llm_chain(GEMINI_MODELS, fix_msgs, max_tokens=8192)
+            fixed_out, _ = await call_llm_chain(GEMINI_MODELS, fix_msgs, max_tokens=16384)
             wb = normalize_worldbook(fixed_out, proj_name)
 
         serialized = json.dumps(wb, ensure_ascii=False, indent=2).encode("utf-8")
@@ -1369,7 +1400,7 @@ async def process_pdf_file(
                     {"role": "system", "content": PDF_TRANSCRIBER_SYSTEM_PROMPT},
                     {"role": "user", "content": user_content},
                 ]
-                batch_text, _ = await call_llm_chain(GEMINI_MODELS, batch_msgs, max_tokens=8192)
+                batch_text, _ = await call_llm_chain(GEMINI_MODELS, batch_msgs, max_tokens=16384)
                 transcript_parts.append(batch_text)
                 prev_tail = batch_text[-500:]
 
@@ -1929,7 +1960,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     tg_file = await msg.photo[-1].get_file()
     raw_bytes = bytes(await tg_file.download_as_bytearray())
 
-    # Сначала проверяем альбом (чтобы /art и /ref на пачку фото собирались целиком!)
     if msg.media_group_id:
         mgid = str(msg.media_group_id)
         if mgid not in album_buffers:
