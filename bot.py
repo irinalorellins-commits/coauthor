@@ -107,7 +107,7 @@ ai_client = AsyncOpenAI(
     api_key=ROUTMY_API_KEY or "MISSING_KEY",
     base_url="https://api.rout.my/v1",
     max_retries=0,
-    timeout=httpx.Timeout(300.0, connect=30.0),
+    timeout=300.0,
 )
 
 # Буфер сборщика альбомов и блокировка сжатия памяти
@@ -358,14 +358,12 @@ def strip_adult_sections(text: str) -> str:
     if not text:
         return text
 
-    # 1. На случай, если в лоре лежит сырой однострочный JSON с экранированными \n
     cleaned = _ADULT_JSON_BLOCK_RE.sub(r"\\n" + _ADULT_PLACEHOLDER, text)
 
-    # 2. Построчная фильтрация разделов [SEXUAL PROFILE], [AFTERCARE], Grok 18+ и т. п.
     lines = cleaned.splitlines()
     out: list[str] = []
     skipping = False
-    skip_mode = ""  # "section" | "numbered"
+    skip_mode = ""
     emitted_placeholder = False
 
     for line in lines:
